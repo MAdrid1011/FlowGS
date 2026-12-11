@@ -1,7 +1,7 @@
 group,label,Pred. R²
-Bicycle,Pred. R²,0.874
-Garden,Pred. R²,0.740
-Stump,Pred. R²,0.753
-Treehill,Pred. R²,0.640
+Bicycle,Pred. R²,0.875
+Garden,Pred. R²,0.741
+Stump,Pred. R²,0.751
+Treehill,Pred. R²,0.642
 Flowers,Pred. R²,0.766
-DrJohn.,Pred. R²,0.740
+DrJohn.,Pred. R²,0.741

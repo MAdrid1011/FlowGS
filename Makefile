@@ -1,16 +1,32 @@
 PYTHON ?= python3
 DATA_ROOT ?= ./data
+NNODES ?= 16
+NODE_RANK ?= 0
+MASTER_ADDR ?= 127.0.0.1
+MASTER_PORT ?= 29500
 
-.PHONY: build kick-the-tires reproduce scale-gauss overhead export-csv clean
+.PHONY: build kick-the-tires reproduce cluster-run cluster-smoke scale-gauss overhead export-csv clean
 
 build:
-	$(PYTHON) -c "from csrc.build_ext import get_ext; get_ext(); print('FlowGS CUDA extension ready')"
+	$(PYTHON) -c "from csrc.build_ext import load_flowgs_ext; load_flowgs_ext(); print('FlowGS CUDA extension ready')"
 
 kick-the-tires:
 	FLOWGS_PYTHON=$(PYTHON) FLOWGS_DATA_ROOT=$(DATA_ROOT) bash scripts/kick_the_tires.sh
 
 reproduce:
 	FLOWGS_PYTHON=$(PYTHON) FLOWGS_DATA_ROOT=$(DATA_ROOT) bash scripts/reproduce_all.sh
+
+cluster-run:
+	torchrun --nnodes=$(NNODES) --nproc_per_node=1 --node_rank=$(NODE_RANK) \
+		--master_addr=$(MASTER_ADDR) --master_port=$(MASTER_PORT) \
+		benchmarks/run_cluster_distributed.py --data_root $(DATA_ROOT) \
+		--out results/cluster_distributed.json
+
+cluster-smoke:
+	torchrun --standalone --nproc_per_node=2 \
+		benchmarks/run_cluster_distributed.py --data_root $(DATA_ROOT) \
+		--scenes bicycle --max_views 2 --trials 3 \
+		--out results/cluster_smoke.json
 
 scale-gauss:
 	$(PYTHON) benchmarks/run_scale_gauss.py --data_root $(DATA_ROOT) --out results/scale_gauss.json

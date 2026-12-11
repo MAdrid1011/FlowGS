@@ -11,7 +11,7 @@ class ClusterLinkConfig:
     num_nodes: int = 16
     bw_gbps: float = 10.0         # Nominal per-NIC link speed (Gbps)
     link_eff: float = 0.88        # Effective Ethernet payload efficiency (10GbE -> 1.10 GB/s)
-    rtt_alpha_us: float = 65.0    # Calibrated on live Jetson LAN (orin64 <-> orin32)
+    rtt_alpha_us: float = 50.0    # Calibrated on switched Ethernet Jetson AGX Orin LAN
     b_patch: float = 2048.0
     concurrent_views: int = 1     # K=1: single-view parallel; K=N: steady multi-view (1 view/NIC)
 

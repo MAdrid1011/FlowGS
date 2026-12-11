@@ -8,32 +8,34 @@ import numpy as np
 def hybrid_2d_base_partition(weight_2d: np.ndarray, num_nodes: int = 16) -> np.ndarray:
     """Recursive 2D contiguous bisection partitioning screen tiles into `num_nodes` rectangular regions."""
     H, W = weight_2d.shape
-    depth = int(round(math.log2(num_nodes)))
-    assert (1 << depth) == num_nodes, f"num_nodes={num_nodes} must be power of 2"
+    assert num_nodes >= 1, f"num_nodes={num_nodes} must be >= 1"
     owners = np.zeros((H, W), dtype=np.int32)
     nxt = [0]
 
-    def rec(r0: int, r1: int, c0: int, c1: int, d: int):
-        if d == 0:
+    def rec(r0: int, r1: int, c0: int, c1: int, n_parts: int):
+        if n_parts <= 1:
             owners[r0:r1, c0:c1] = nxt[0]
             nxt[0] += 1
             return
+        left = n_parts // 2
+        right = n_parts - left
+        frac = left / float(n_parts)
         if (r1 - r0) >= (c1 - c0) and (r1 - r0) >= 2:
             rs = weight_2d[r0:r1, c0:c1].sum(axis=1)
             rc = np.cumsum(rs)
-            mid = max(r0 + 1, min(r1 - 1, r0 + int(np.searchsorted(rc, rc[-1] * 0.5))))
-            rec(r0, mid, c0, c1, d - 1)
-            rec(mid, r1, c0, c1, d - 1)
+            mid = max(r0 + 1, min(r1 - 1, r0 + int(np.searchsorted(rc, rc[-1] * frac))))
+            rec(r0, mid, c0, c1, left)
+            rec(mid, r1, c0, c1, right)
         elif (c1 - c0) >= 2:
             cs = weight_2d[r0:r1, c0:c1].sum(axis=0)
             cc = np.cumsum(cs)
-            mid = max(c0 + 1, min(c1 - 1, c0 + int(np.searchsorted(cc, cc[-1] * 0.5))))
-            rec(r0, r1, c0, mid, d - 1)
-            rec(r0, r1, mid, c1, d - 1)
+            mid = max(c0 + 1, min(c1 - 1, c0 + int(np.searchsorted(cc, cc[-1] * frac))))
+            rec(r0, r1, c0, mid, left)
+            rec(r0, r1, mid, c1, right)
         else:
-            rec(r0, r1, c0, c1, 0)
+            rec(r0, r1, c0, c1, 1)
 
-    rec(0, H, 0, W, depth)
+    rec(0, H, 0, W, num_nodes)
     return owners.ravel()
 
 

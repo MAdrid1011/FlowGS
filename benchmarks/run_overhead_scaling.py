@@ -1,11 +1,11 @@
-import os
 #!/usr/bin/env python3
-"""Measure 3-scene FlowGS overhead scaling (Memory vs N, Ctrl+Merge vs N, KD-Tree Build vs 1x-8x) on Orin64."""
+"""Measure 3-scene FlowGS overhead scaling (Memory vs N, Ctrl+Merge vs N, KD-Tree Build vs 1x-8x) on AGX Orin."""
 from __future__ import annotations
 
 import gc
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path

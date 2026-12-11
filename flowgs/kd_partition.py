@@ -19,41 +19,45 @@ def build_kdtree_microshards(means_np: np.ndarray, M: int = 256, N: int = 16):
     """
     t0 = time.perf_counter()
     n_pts = means_np.shape[0]
-    depth = int(round(math.log2(M)))
-    assert (1 << depth) == M, f"M={M} must be a power of 2"
+    assert M >= 1, f"M={M} must be >= 1"
     shard_ids = np.zeros(n_pts, dtype=np.int32)
     indices = np.arange(n_pts, dtype=np.int32)
 
-    def rec(idx_arr: np.ndarray, level: int, sid_offset: int):
-        if level == depth:
+    def rec(idx_arr: np.ndarray, level: int, sid_offset: int, m_parts: int):
+        if m_parts <= 1:
             shard_ids[idx_arr] = sid_offset
             return {"leaf": True, "sid": sid_offset}
+        left_m = m_parts // 2
+        right_m = m_parts - left_m
         axis = level % 3
         vals = means_np[idx_arr, axis]
-        mid = len(idx_arr) // 2
+        mid = int(round(len(idx_arr) * (left_m / float(m_parts))))
+        mid = max(1, min(len(idx_arr) - 1, mid))
         part = np.argpartition(vals, mid)
         left_idx = idx_arr[part[:mid]]
         right_idx = idx_arr[part[mid:]]
         split_val = float(vals[part[mid]])
-        half = 1 << (depth - level - 1)
         return {
             "leaf": False,
             "axis": axis,
             "split": split_val,
-            "left": rec(left_idx, level + 1, sid_offset),
-            "right": rec(right_idx, level + 1, sid_offset + half),
+            "left": rec(left_idx, level + 1, sid_offset, left_m),
+            "right": rec(right_idx, level + 1, sid_offset + left_m, right_m),
         }
 
-    tree = rec(indices, 0, 0)
+    tree = rec(indices, 0, 0, M)
 
     # Subtree permutation interleaving: every contiguous block of N spatial sibling shards
     # is bijectively mapped onto all N peer GPUs using a stride/XOR permutation per group.
     shard_to_node = np.zeros(M, dtype=np.int32)
+    is_pow2_n = (N & (N - 1)) == 0
     for sid in range(M):
         grp = sid // N
         pos = sid % N
-        # Bijective cyclic-XOR interleaving across sibling subtrees prevents directional alignment
-        shard_to_node[sid] = (pos ^ (grp % N)) % N
+        if is_pow2_n:
+            shard_to_node[sid] = (pos ^ (grp % N)) % N
+        else:
+            shard_to_node[sid] = (pos + grp) % N
 
     build_time_s = time.perf_counter() - t0
     return shard_ids, tree, shard_to_node, build_time_s

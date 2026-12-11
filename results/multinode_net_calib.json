@@ -1,5 +1,5 @@
 {
-  "server_ip": "10.156.136.79",
+  "server_ip": "192.168.1.2",
   "rtt_alpha_us_64B": 1671.347999945283,
   "rtt_2KB_us": 1330.9919741004705,
   "measured_records": [

@@ -1,20 +1,20 @@
 group,label,Traffic (MB/frame)
 __caption__,,(a) Amortized vs. Raw-Count Traffic & Mean Fallback
-Bicycle,Grendel-GS,76.44
+Bicycle,Grendel-GS,76.45
 Bicycle,Raw-Count,69.34
 Bicycle,Amortized,47.08
-Garden,Grendel-GS,86.90
+Garden,Grendel-GS,91.18
 Garden,Raw-Count,60.09
 Garden,Amortized,45.34
-Stump,Grendel-GS,44.85
+Stump,Grendel-GS,46.33
 Stump,Raw-Count,44.09
-Stump,Amortized,31.25
-Treehill,Grendel-GS,41.93
+Stump,Amortized,31.26
+Treehill,Grendel-GS,42.30
 Treehill,Raw-Count,44.57
 Treehill,Amortized,29.35
-Flowers,Grendel-GS,41.40
+Flowers,Grendel-GS,42.44
 Flowers,Raw-Count,39.18
 Flowers,Amortized,27.46
-DrJohn.,Grendel-GS,24.20
+DrJohn.,Grendel-GS,24.37
 DrJohn.,Raw-Count,41.15
 DrJohn.,Amortized,20.29

@@ -3,11 +3,26 @@
 #include <cuda_fp16.h>
 #include <stdint.h>
 
+template <typename PatchT>
+__device__ __forceinline__ PatchT float_to_patch(float v);
+template <>
+__device__ __forceinline__ __half float_to_patch<__half>(float v) { return __float2half(v); }
+template <>
+__device__ __forceinline__ float float_to_patch<float>(float v) { return v; }
+
+template <typename PatchT>
+__device__ __forceinline__ float patch_to_float(PatchT v);
+template <>
+__device__ __forceinline__ float patch_to_float<__half>(__half v) { return __half2float(v); }
+template <>
+__device__ __forceinline__ float patch_to_float<float>(float v) { return v; }
+
 // ============================================================================
 // Kernel 1: Source-Side In-Place Associative Reduction (Combiner)
-// Pre-blends each dense partial tile (shard, tile) into a 16x16 FP16 (RGB, T)
-// Patch (exact 2048 B wire payload) AND emits scalar T_max / T_mean envelope.
+// Pre-blends each dense partial tile (shard, tile) into a 16x16 FP16 (or FP32
+// for precision-audit mode) (RGB, T) Patch AND emits scalar T_max / T_mean.
 // ============================================================================
+template <typename PatchT>
 __global__ void preblend_patches_kernel(
     int H, int W, int tile_w, int num_patches,
     const int32_t* __restrict__ patch_tile_ids,
@@ -17,7 +32,7 @@ __global__ void preblend_patches_kernel(
     const float* __restrict__ conics,
     const float* __restrict__ colors,
     const float* __restrict__ opacities,
-    __half* __restrict__ patch_rgba_fp16,  // [num_patches, 256, 4]
+    PatchT* __restrict__ patch_rgba,       // [num_patches, 256, 4]
     float* __restrict__ patch_Tmax,        // [num_patches]
     float* __restrict__ patch_Tmean,       // [num_patches]
     int64_t* __restrict__ patch_cycles     // [num_patches]
@@ -99,12 +114,12 @@ __global__ void preblend_patches_kernel(
         if (__syncthreads_count(done) == 256) break;
     }
 
-    // Store exact 2048 B FP16 (R, G, B, T) patch
+    // Store exact 2048 B FP16 (or FP32 audit) (R, G, B, T) patch
     int base_out = (p * 256 + tid) * 4;
-    patch_rgba_fp16[base_out + 0] = __float2half(acc_r);
-    patch_rgba_fp16[base_out + 1] = __float2half(acc_g);
-    patch_rgba_fp16[base_out + 2] = __float2half(acc_b);
-    patch_rgba_fp16[base_out + 3] = __float2half(inside ? T : 0.0f);
+    patch_rgba[base_out + 0] = float_to_patch<PatchT>(acc_r);
+    patch_rgba[base_out + 1] = float_to_patch<PatchT>(acc_g);
+    patch_rgba[base_out + 2] = float_to_patch<PatchT>(acc_b);
+    patch_rgba[base_out + 3] = float_to_patch<PatchT>(inside ? T : 0.0f);
 
     // Zero-extra-pass transmittance envelope reduction (T_max & T_mean)
     float t_val = inside ? T : 0.0f;
@@ -136,6 +151,7 @@ __global__ void preblend_patches_kernel(
 //   - bit 31 == 1: FP16 Patch ID   (O(1) Porter-Duff associative FMA!)
 // Supports stateful multi-wave continuation via persistent state_rgba [H,W,4].
 // ============================================================================
+template <typename PatchT>
 __global__ void unified_hybrid_compositor_kernel(
     int H, int W, int tile_h, int tile_w, int is_first_wave,
     const int32_t* __restrict__ tile_token_offsets,
@@ -144,7 +160,7 @@ __global__ void unified_hybrid_compositor_kernel(
     const float* __restrict__ conics,
     const float* __restrict__ colors,
     const float* __restrict__ opacities,
-    const __half* __restrict__ patch_rgba_fp16,
+    const PatchT* __restrict__ patch_rgba,
     float* __restrict__ state_rgba,        // [H, W, 4] persistent (R,G,B,T)
     float* __restrict__ out_rgb,           // [H, W, 3]
     float* __restrict__ tile_Tmax,         // [num_tiles]
@@ -213,10 +229,10 @@ __global__ void unified_hybrid_compositor_kernel(
                     if (!done) {
                         int pid = (int)(tok & 0x7FFFFFFFu);
                         int pbase = (pid * 256 + tid) * 4;
-                        float cp_r = __half2float(patch_rgba_fp16[pbase + 0]);
-                        float cp_g = __half2float(patch_rgba_fp16[pbase + 1]);
-                        float cp_b = __half2float(patch_rgba_fp16[pbase + 2]);
-                        float tp   = __half2float(patch_rgba_fp16[pbase + 3]);
+                        float cp_r = patch_to_float<PatchT>(patch_rgba[pbase + 0]);
+                        float cp_g = patch_to_float<PatchT>(patch_rgba[pbase + 1]);
+                        float cp_b = patch_to_float<PatchT>(patch_rgba[pbase + 2]);
+                        float tp   = patch_to_float<PatchT>(patch_rgba[pbase + 3]);
                         acc_r += T * cp_r;
                         acc_g += T * cp_g;
                         acc_b += T * cp_b;
@@ -289,55 +305,90 @@ void launch_preblend_patches(
     int H, int W, int tile_w,
     torch::Tensor patch_tile_ids, torch::Tensor patch_offsets, torch::Tensor patch_splat_ids,
     torch::Tensor means2d, torch::Tensor conics, torch::Tensor colors, torch::Tensor opacities,
-    torch::Tensor patch_rgba_fp16, torch::Tensor patch_Tmax, torch::Tensor patch_Tmean,
+    torch::Tensor patch_rgba, torch::Tensor patch_Tmax, torch::Tensor patch_Tmean,
     torch::Tensor patch_cycles
 ) {
     int num_patches = patch_tile_ids.size(0);
     if (num_patches == 0) return;
     dim3 grid(num_patches);
     dim3 block(16, 16);
-    preblend_patches_kernel<<<grid, block>>>(
-        H, W, tile_w, num_patches,
-        patch_tile_ids.data_ptr<int32_t>(),
-        patch_offsets.data_ptr<int32_t>(),
-        patch_splat_ids.data_ptr<int32_t>(),
-        means2d.data_ptr<float>(),
-        conics.data_ptr<float>(),
-        colors.data_ptr<float>(),
-        opacities.data_ptr<float>(),
-        reinterpret_cast<__half*>(patch_rgba_fp16.data_ptr<at::Half>()),
-        patch_Tmax.data_ptr<float>(),
-        patch_Tmean.data_ptr<float>(),
-        patch_cycles.data_ptr<int64_t>()
-    );
+    if (patch_rgba.scalar_type() == torch::kFloat32) {
+        preblend_patches_kernel<float><<<grid, block>>>(
+            H, W, tile_w, num_patches,
+            patch_tile_ids.data_ptr<int32_t>(),
+            patch_offsets.data_ptr<int32_t>(),
+            patch_splat_ids.data_ptr<int32_t>(),
+            means2d.data_ptr<float>(),
+            conics.data_ptr<float>(),
+            colors.data_ptr<float>(),
+            opacities.data_ptr<float>(),
+            patch_rgba.data_ptr<float>(),
+            patch_Tmax.data_ptr<float>(),
+            patch_Tmean.data_ptr<float>(),
+            patch_cycles.data_ptr<int64_t>()
+        );
+    } else {
+        preblend_patches_kernel<__half><<<grid, block>>>(
+            H, W, tile_w, num_patches,
+            patch_tile_ids.data_ptr<int32_t>(),
+            patch_offsets.data_ptr<int32_t>(),
+            patch_splat_ids.data_ptr<int32_t>(),
+            means2d.data_ptr<float>(),
+            conics.data_ptr<float>(),
+            colors.data_ptr<float>(),
+            opacities.data_ptr<float>(),
+            reinterpret_cast<__half*>(patch_rgba.data_ptr<at::Half>()),
+            patch_Tmax.data_ptr<float>(),
+            patch_Tmean.data_ptr<float>(),
+            patch_cycles.data_ptr<int64_t>()
+        );
+    }
 }
 
 void launch_unified_hybrid_compositor(
     int H, int W, int tile_h, int tile_w, int is_first_wave,
     torch::Tensor tile_token_offsets, torch::Tensor tile_tokens,
     torch::Tensor means2d, torch::Tensor conics, torch::Tensor colors, torch::Tensor opacities,
-    torch::Tensor patch_rgba_fp16, torch::Tensor state_rgba, torch::Tensor out_rgb,
+    torch::Tensor patch_rgba, torch::Tensor state_rgba, torch::Tensor out_rgb,
     torch::Tensor tile_Tmax, torch::Tensor tile_cycles
 ) {
     dim3 grid(tile_w, tile_h);
     dim3 block(16, 16);
-    const __half* p_ptr = (patch_rgba_fp16.numel() > 0)
-        ? reinterpret_cast<const __half*>(patch_rgba_fp16.data_ptr<at::Half>())
-        : nullptr;
-    unified_hybrid_compositor_kernel<<<grid, block>>>(
-        H, W, tile_h, tile_w, is_first_wave,
-        tile_token_offsets.data_ptr<int32_t>(),
-        reinterpret_cast<const uint32_t*>(tile_tokens.data_ptr<int32_t>()),
-        means2d.data_ptr<float>(),
-        conics.data_ptr<float>(),
-        colors.data_ptr<float>(),
-        opacities.data_ptr<float>(),
-        p_ptr,
-        state_rgba.data_ptr<float>(),
-        out_rgb.data_ptr<float>(),
-        tile_Tmax.data_ptr<float>(),
-        tile_cycles.data_ptr<int64_t>()
-    );
+    if (patch_rgba.scalar_type() == torch::kFloat32) {
+        const float* p_ptr = (patch_rgba.numel() > 0) ? patch_rgba.data_ptr<float>() : nullptr;
+        unified_hybrid_compositor_kernel<float><<<grid, block>>>(
+            H, W, tile_h, tile_w, is_first_wave,
+            tile_token_offsets.data_ptr<int32_t>(),
+            reinterpret_cast<const uint32_t*>(tile_tokens.data_ptr<int32_t>()),
+            means2d.data_ptr<float>(),
+            conics.data_ptr<float>(),
+            colors.data_ptr<float>(),
+            opacities.data_ptr<float>(),
+            p_ptr,
+            state_rgba.data_ptr<float>(),
+            out_rgb.data_ptr<float>(),
+            tile_Tmax.data_ptr<float>(),
+            tile_cycles.data_ptr<int64_t>()
+        );
+    } else {
+        const __half* p_ptr = (patch_rgba.numel() > 0)
+            ? reinterpret_cast<const __half*>(patch_rgba.data_ptr<at::Half>())
+            : nullptr;
+        unified_hybrid_compositor_kernel<__half><<<grid, block>>>(
+            H, W, tile_h, tile_w, is_first_wave,
+            tile_token_offsets.data_ptr<int32_t>(),
+            reinterpret_cast<const uint32_t*>(tile_tokens.data_ptr<int32_t>()),
+            means2d.data_ptr<float>(),
+            conics.data_ptr<float>(),
+            colors.data_ptr<float>(),
+            opacities.data_ptr<float>(),
+            p_ptr,
+            state_rgba.data_ptr<float>(),
+            out_rgb.data_ptr<float>(),
+            tile_Tmax.data_ptr<float>(),
+            tile_cycles.data_ptr<int64_t>()
+        );
+    }
 }
 
 __global__ void associative_merge_kernel(

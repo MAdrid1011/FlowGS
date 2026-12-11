@@ -31,11 +31,12 @@ def main():
     data = json.loads(JSON_PATH.read_text())
 
     # ── 1) Fig. 8(a): Median Throughput (FPS) across 6 scenes + GMean ────────
+    # Note: 'grendel_hist' implements published Grendel-GS (Uniform 3D + Historical-Runtime 2D).
     methods_8a = [
         ("single", "Single-Orin"),
-        ("lpt", "LPT"),
         ("retinags", "RetinaGS"),
-        ("grendel", "Grendel-GS"),
+        ("lpt", "LPT"),
+        ("grendel_hist", "Grendel-GS"),
         ("flowgs", "FlowGS"),
     ]
     fps_by_m = {k: [] for k, _ in methods_8a}
@@ -69,14 +70,14 @@ def main():
         ["series", "Frame Latency (ms)"],
         ["__caption__", "(b) Frame Latency CDF (All 138 Test Views)"],
         ["__ylabel__", "Cumulative Views (%)"],
-        ["__xlim__", "0", "75"],
+        ["__xlim__", "0", "55"],
         ["__vline__", "16.67", "16.6 ms (60 FPS)", "right"],
     ]
     cdf_methods = [
         ("flowgs", "FlowGS"),
-        ("grendel", "Grendel-GS"),
-        ("retinags", "RetinaGS"),
+        ("grendel_hist", "Grendel-GS"),
         ("lpt", "LPT"),
+        ("retinags", "RetinaGS"),
     ]
     pooled = {k: [] for k, _ in cdf_methods}
     for m_key, m_disp in cdf_methods:
@@ -96,10 +97,10 @@ def main():
         ["__legend__", "", "", "", "", "R: RetinaGS   G: Grendel-GS   F: FlowGS"],
         ["__palette__", "", "", "", "", "#3B82F6 #F59E0B #EF4444 #10B981 #64748B"],
     ]
-    bd_summary = {m: {c: [] for c in ["fe", "pb", "comm", "be", "sw", "ctrl", "tot"]} for m in ["retinags", "grendel", "flowgs"]}
+    bd_summary = {m: {c: [] for c in ["fe", "pb", "comm", "be", "sw", "ctrl", "tot"]} for m in ["retinags", "grendel_hist", "flowgs"]}
     for s_key, s_disp in SCENES:
         vs = data["scenes"][s_key]["views"]
-        for m_key, tag in [("retinags", "R"), ("grendel", "G"), ("flowgs", "F")]:
+        for m_key, tag in [("retinags", "R"), ("grendel_hist", "G"), ("flowgs", "F")]:
             fe = float(np.mean([v["methods"][m_key]["k1"]["fe_ms"] for v in vs]))
             pb = float(np.mean([v["methods"][m_key]["k1"]["pb_ms"] for v in vs]))
             cm = float(np.mean([v["methods"][m_key]["k1"]["comm_ms"] for v in vs]))
@@ -132,10 +133,10 @@ def main():
         ["__caption__", "", "(b) Cross-Node Traffic vs. Lower Bound"],
     ]
     rows_9b_lb = [["group", "label", "Traffic (Lower Bound)"]]
-    tr_summary = {m: [] for m in ["retinags", "grendel", "flowgs", "lb"]}
+    tr_summary = {m: [] for m in ["retinags", "grendel_hist", "flowgs", "lb"]}
     for s_key, s_disp in SCENES:
         vs = data["scenes"][s_key]["views"]
-        for m_key, m_disp in [("retinags", "RetinaGS"), ("grendel", "Grendel-GS"), ("flowgs", "FlowGS")]:
+        for m_key, m_disp in [("retinags", "RetinaGS"), ("grendel_hist", "Grendel-GS"), ("flowgs", "FlowGS")]:
             mb = float(np.mean([v["methods"][m_key]["total_bytes_mb"] for v in vs]))
             tr_summary[m_key].append(mb)
             rows_9b.append([s_disp, m_disp, f"{mb:.2f}"])
@@ -150,7 +151,8 @@ def main():
 
     # ── 5) Fig. 10: Progressive Ablation (P95 Speedup + Norm. Traffic) ───────
     ab_methods = [
-        ("grendel", "Base"),
+        ("grendel_hist", "Base"),
+        ("b0_interleave", "+Interl."),
         ("m1_amort", "+Hybrid"),
         ("m1_pipe", "+Pipe"),
         ("flowgs", "FlowGS"),
@@ -164,10 +166,10 @@ def main():
 
     for s_key, s_disp in SCENES:
         vs = data["scenes"][s_key]["views"]
-        base_p95 = float(np.percentile([v["methods"]["grendel"]["k1"]["total_ms"] for v in vs], 95))
-        base_p99 = float(np.percentile([v["methods"]["grendel"]["k1"]["total_ms"] for v in vs], 99))
-        base_med = float(np.median([v["methods"]["grendel"]["k1"]["total_ms"] for v in vs]))
-        base_mb = float(np.mean([v["methods"]["grendel"]["total_bytes_mb"] for v in vs]))
+        base_p95 = float(np.percentile([v["methods"]["grendel_hist"]["k1"]["total_ms"] for v in vs], 95))
+        base_p99 = float(np.percentile([v["methods"]["grendel_hist"]["k1"]["total_ms"] for v in vs], 99))
+        base_med = float(np.median([v["methods"]["grendel_hist"]["k1"]["total_ms"] for v in vs]))
+        base_mb = float(np.mean([v["methods"]["grendel_hist"]["total_bytes_mb"] for v in vs]))
         for m_key, m_disp in ab_methods:
             arr = [v["methods"][m_key]["k1"]["total_ms"] for v in vs]
             p95 = float(np.percentile(arr, 95))
@@ -255,13 +257,14 @@ def main():
     with open(CSV_DIR / "fig12a_m2_r2.csv", "w", newline="") as f:
         csv.writer(f).writerows(rows_12a_line)
 
+    p95_pooled_fg = float(np.percentile(pooled["flowgs"], 95))
     rows_12b_cdf = [
         ["series", "Frame Latency (ms)"],
         ["__caption__", "(b) Upper-Tail Latency CDF Across All 138 Views"],
         ["__ylabel__", "Cumulative Views (%)"],
-        ["__xlim__", "7", "15"],
+        ["__xlim__", "5", "13"],
         ["__ylim__", "50", "102"],
-        ["__vline__", "10.48", "FlowGS P95 (10.5 ms)", "right_mid"],
+        ["__vline__", f"{p95_pooled_fg:.2f}", f"FlowGS P95 ({p95_pooled_fg:.1f} ms)", "right_mid"],
     ]
     for m_key, m_disp in [
         ("flowgs", "Patch-First"),
@@ -276,40 +279,89 @@ def main():
         csv.writer(f).writerows(rows_12b_cdf)
 
     # ── Print Verified Numbers Summary for paper/Evaluation.md ───────────────
-    print("=== 6.2 QUALITY (TABLE II) ===")
-    q_all = {k: [] for k in ["ref_gt_psnr", "ref_gt_ssim", "ref_gt_lpips", "retinags_gt_psnr", "retinags_gt_ssim", "retinags_gt_lpips", "flowgs_gt_psnr", "flowgs_gt_ssim", "flowgs_gt_lpips"]}
+    print("=== 6.2 QUALITY & FP32-vs-FP16 DECOMPOSITION (TABLE II) ===")
+    has_lpips = "ref_gt_lpips" in data["scenes"]["bicycle"]["views"][0]["quality"]
+    q_keys = ["ref_gt_psnr", "ref_gt_ssim", "retinags_gt_psnr", "retinags_gt_ssim", "flowgs_gt_psnr", "flowgs_gt_ssim"]
+    if has_lpips:
+        q_keys += ["ref_gt_lpips", "retinags_gt_lpips", "flowgs_gt_lpips"]
+    q_all = {k: [] for k in q_keys}
+    f32_ref, f16_ref, r32_ref, r16_ref = [], [], [], []
+    f32_gt, r32_gt = [], []
     for s_key, s_disp in SCENES:
         vs = data["scenes"][s_key]["views"]
-        vals = {k: float(np.mean([v["quality"][k] for v in vs])) for k in q_all}
+        vals = {k: float(np.mean([v["quality"][k] for v in vs])) for k in q_keys}
         for k, val in vals.items():
             q_all[k].append(val)
-        print(f"  {s_disp:8s} | Ref {vals['ref_gt_psnr']:.2f}/{vals['ref_gt_ssim']:.3f}/{vals['ref_gt_lpips']:.3f} | Ret {vals['retinags_gt_psnr']:.2f}/{vals['retinags_gt_ssim']:.3f}/{vals['retinags_gt_lpips']:.3f} | Flw {vals['flowgs_gt_psnr']:.2f}/{vals['flowgs_gt_ssim']:.3f}/{vals['flowgs_gt_lpips']:.3f}")
-    print(f"  Average  | Ref {np.mean(q_all['ref_gt_psnr']):.2f}/{np.mean(q_all['ref_gt_ssim']):.3f}/{np.mean(q_all['ref_gt_lpips']):.3f} | Ret {np.mean(q_all['retinags_gt_psnr']):.2f}/{np.mean(q_all['retinags_gt_ssim']):.3f}/{np.mean(q_all['retinags_gt_lpips']):.3f} | Flw {np.mean(q_all['flowgs_gt_psnr']):.2f}/{np.mean(q_all['flowgs_gt_ssim']):.3f}/{np.mean(q_all['flowgs_gt_lpips']):.3f}")
+        lp_r = f"/{vals['ref_gt_lpips']:.3f}" if has_lpips else ""
+        lp_ret = f"/{vals['retinags_gt_lpips']:.3f}" if has_lpips else ""
+        lp_f = f"/{vals['flowgs_gt_lpips']:.3f}" if has_lpips else ""
+        print(f"  {s_disp:8s} | Ref {vals['ref_gt_psnr']:.2f}/{vals['ref_gt_ssim']:.3f}{lp_r} | Ret {vals['retinags_gt_psnr']:.2f}/{vals['retinags_gt_ssim']:.3f}{lp_ret} | Flw {vals['flowgs_gt_psnr']:.2f}/{vals['flowgs_gt_ssim']:.3f}{lp_f}")
+        if "flowgs_fp32_vs_ref_psnr" in vs[0]["quality"]:
+            f32_r = float(np.mean([v["quality"]["flowgs_fp32_vs_ref_psnr"] for v in vs]))
+            f16_r = float(np.mean([v["quality"]["flowgs_vs_ref_psnr"] for v in vs]))
+            r32_r = float(np.mean([v["quality"]["retinags_fp32_vs_ref_psnr"] for v in vs]))
+            r16_r = float(np.mean([v["quality"]["retinags_vs_ref_psnr"] for v in vs]))
+            f32_g = float(np.mean([v["quality"]["flowgs_fp32_gt_psnr"] for v in vs]))
+            r32_g = float(np.mean([v["quality"]["retinags_fp32_gt_psnr"] for v in vs]))
+            f32_ref.append(f32_r); f16_ref.append(f16_r); r32_ref.append(r32_r); r16_ref.append(r16_r)
+            f32_gt.append(f32_g); r32_gt.append(r32_g)
+            print(f"    FP32-Audit: FlowGS_FP32_gt={f32_g:.2f} (vsRef={f32_r:.2f}) vs FP16_gt={vals['flowgs_gt_psnr']:.2f} (vsRef={f16_r:.2f}) | Ret_FP32_gt={r32_g:.2f} (vsRef={r32_r:.2f}) vs FP16_gt={vals['retinags_gt_psnr']:.2f}")
+    lp_ar = f"/{np.mean(q_all['ref_gt_lpips']):.3f}" if has_lpips else ""
+    lp_aret = f"/{np.mean(q_all['retinags_gt_lpips']):.3f}" if has_lpips else ""
+    lp_af = f"/{np.mean(q_all['flowgs_gt_lpips']):.3f}" if has_lpips else ""
+    print(f"  Average  | Ref {np.mean(q_all['ref_gt_psnr']):.2f}/{np.mean(q_all['ref_gt_ssim']):.3f}{lp_ar} | Ret {np.mean(q_all['retinags_gt_psnr']):.2f}/{np.mean(q_all['retinags_gt_ssim']):.3f}{lp_aret} | Flw {np.mean(q_all['flowgs_gt_psnr']):.2f}/{np.mean(q_all['flowgs_gt_ssim']):.3f}{lp_af}")
+    if f32_ref:
+        print(f"  6-Scene Audit Avg: FlowGS_FP32_gt={np.mean(f32_gt):.3f} (vsRef={np.mean(f32_ref):.2f} dB) | FlowGS_FP16_gt={np.mean(q_all['flowgs_gt_psnr']):.3f} (vsRef={np.mean(f16_ref):.2f} dB) | Ret_FP32_gt={np.mean(r32_gt):.3f} (vsRef={np.mean(r32_ref):.2f} dB)")
+
+    print("\n=== EQ.(3) SHARED-SPLAT OVER-SELECTION AUDIT (138 VIEWS) ===")
+    os_grp, os_mb, os_pct = [], [], []
+    for s_key, s_disp in SCENES:
+        vs = data["scenes"][s_key]["views"]
+        if "overselect_group_pct" in vs[0]["methods"]["flowgs"]:
+            g = float(np.mean([v["methods"]["flowgs"]["overselect_group_pct"] for v in vs]))
+            m = float(np.mean([v["methods"]["flowgs"]["overselect_excess_mb"] for v in vs]))
+            p = float(np.mean([v["methods"]["flowgs"]["overselect_excess_pct"] for v in vs]))
+            os_grp.append(g); os_mb.append(m); os_pct.append(p)
+            print(f"  {s_disp:8s}: overselect_groups={g:.2f}% | excess={m:.2f} MB ({p:.2f}% of frame traffic)")
+    if os_grp:
+        print(f"  6-Scene Mean: overselect_groups={np.mean(os_grp):.2f}% | excess={np.mean(os_mb):.2f} MB ({np.mean(os_pct):.2f}% of frame traffic)")
+
+    print("\n=== GRENDEL-GS HISTORICAL-RUNTIME 2D CHECK ===")
+    if "grendel_hist" in data["scenes"]["bicycle"]["views"][0]["methods"]:
+        gh_fps, gh_p95, gh_all = [], [], []
+        for s_key, s_disp in SCENES:
+            vs = data["scenes"][s_key]["views"]
+            arr = [v["methods"]["grendel_hist"]["k1"]["total_ms"] for v in vs]
+            gh_fps.append(1000.0 / float(np.median(arr)))
+            gh_p95.append(float(np.percentile(arr, 95)))
+            gh_all.extend(arr)
+            print(f"  {s_disp:8s}: Hist-2D med={np.median(arr):.2f} ms ({1000/np.median(arr):.1f} FPS), P95={np.percentile(arr,95):.2f} ms")
+        print(f"  Grendel-Hist GMean FPS={geomean(gh_fps):.2f} (FlowGS speedup={gm_fps['flowgs']/geomean(gh_fps):.2f}x) | GMean P95={geomean(gh_p95):.2f} ms | SLO={np.mean(np.array(gh_all)<=16.667)*100:.1f}%")
 
     print("\n=== 6.2 PERFORMANCE (FIG 8) ===")
-    print(f"  GMean FPS: Single={gm_fps['single']:.2f}, LPT={gm_fps['lpt']:.2f}, Retina={gm_fps['retinags']:.2f}, Grendel={gm_fps['grendel']:.2f}, FlowGS={gm_fps['flowgs']:.2f}")
-    print(f"  Speedup FlowGS vs: Single={gm_fps['flowgs']/gm_fps['single']:.2f}x, Grendel={gm_fps['flowgs']/gm_fps['grendel']:.2f}x, Retina={gm_fps['flowgs']/gm_fps['retinags']:.2f}x, LPT={gm_fps['flowgs']/gm_fps['lpt']:.2f}x")
-    sp_vs_g = [fps_by_m["flowgs"][i] / fps_by_m["grendel"][i] for i in range(6)]
-    print(f"  Per-scene FlowGS/Grendel med speedup: {[round(x,2) for x in sp_vs_g]} (range {min(sp_vs_g):.2f}x - {max(sp_vs_g):.2f}x)")
+    print(f"  GMean FPS: Single={gm_fps['single']:.2f}, Retina={gm_fps['retinags']:.2f}, LPT={gm_fps['lpt']:.2f}, Grendel-Hist={gm_fps['grendel_hist']:.2f}, FlowGS={gm_fps['flowgs']:.2f}")
+    print(f"  Speedup FlowGS vs: Single={gm_fps['flowgs']/gm_fps['single']:.2f}x, Grendel-Hist={gm_fps['flowgs']/gm_fps['grendel_hist']:.2f}x, Retina={gm_fps['flowgs']/gm_fps['retinags']:.2f}x, LPT={gm_fps['flowgs']/gm_fps['lpt']:.2f}x")
+    sp_vs_g = [fps_by_m["flowgs"][i] / fps_by_m["grendel_hist"][i] for i in range(6)]
+    print(f"  Per-scene FlowGS/Grendel-Hist med speedup: {[round(x,2) for x in sp_vs_g]} (range {min(sp_vs_g):.2f}x - {max(sp_vs_g):.2f}x)")
     p95_scenes = [float(np.percentile([v["methods"]["flowgs"]["k1"]["total_ms"] for v in data["scenes"][s]["views"]], 95)) for s, _ in SCENES]
     p99_scenes = [float(np.percentile([v["methods"]["flowgs"]["k1"]["total_ms"] for v in data["scenes"][s]["views"]], 99)) for s, _ in SCENES]
-    gp95_scenes = [float(np.percentile([v["methods"]["grendel"]["k1"]["total_ms"] for v in data["scenes"][s]["views"]], 95)) for s, _ in SCENES]
-    gp99_scenes = [float(np.percentile([v["methods"]["grendel"]["k1"]["total_ms"] for v in data["scenes"][s]["views"]], 99)) for s, _ in SCENES]
-    print(f"  Geomean scene P95: FlowGS={geomean(p95_scenes):.2f} ms (Grendel={geomean(gp95_scenes):.2f} ms, {geomean(gp95_scenes)/geomean(p95_scenes):.2f}x)")
-    print(f"  Geomean scene P99: FlowGS={geomean(p99_scenes):.2f} ms (Grendel={geomean(gp99_scenes):.2f} ms, {geomean(gp99_scenes)/geomean(p99_scenes):.2f}x)")
+    gp95_scenes = [float(np.percentile([v["methods"]["grendel_hist"]["k1"]["total_ms"] for v in data["scenes"][s]["views"]], 95)) for s, _ in SCENES]
+    gp99_scenes = [float(np.percentile([v["methods"]["grendel_hist"]["k1"]["total_ms"] for v in data["scenes"][s]["views"]], 99)) for s, _ in SCENES]
+    print(f"  Geomean scene P95: FlowGS={geomean(p95_scenes):.2f} ms (Grendel-Hist={geomean(gp95_scenes):.2f} ms, {geomean(gp95_scenes)/geomean(p95_scenes):.2f}x)")
+    print(f"  Geomean scene P99: FlowGS={geomean(p99_scenes):.2f} ms (Grendel-Hist={geomean(gp99_scenes):.2f} ms, {geomean(gp99_scenes)/geomean(p99_scenes):.2f}x)")
     pf = np.sort(pooled["flowgs"])
     print(f"  Pooled 138-view FlowGS: P95={np.percentile(pf,95):.2f} ms, P99={np.percentile(pf,99):.2f} ms, 2nd-worst={pf[-2]:.2f} ms, max={pf[-1]:.2f} ms, <=16.67ms={np.mean(pf<=16.667)*100:.1f}%")
-    for m_key in ["grendel", "retinags", "lpt"]:
+    for m_key in ["grendel_hist", "retinags", "lpt"]:
         arr = np.asarray(pooled[m_key])
-        print(f"  Pooled 138-view {m_key:8s}: P95={np.percentile(arr,95):.2f} ms, P99={np.percentile(arr,99):.2f} ms, <=16.67ms={np.mean(arr<=16.667)*100:.1f}%")
+        print(f"  Pooled 138-view {m_key:12s}: P95={np.percentile(arr,95):.2f} ms, P99={np.percentile(arr,99):.2f} ms, <=16.67ms={np.mean(arr<=16.667)*100:.1f}%")
 
     print("\n=== 6.2 BREAKDOWN & TRAFFIC (FIG 9) ===")
-    for m_key in ["retinags", "grendel", "flowgs"]:
+    for m_key in ["retinags", "grendel_hist", "flowgs"]:
         b = bd_summary[m_key]
-        print(f"  {m_key:8s} 6-scene mean: tot={np.mean(b['tot']):.2f} (fe={np.mean(b['fe']):.2f}, pb={np.mean(b['pb']):.2f}, comm={np.mean(b['comm']):.2f}, be={np.mean(b['be']):.2f}, sw={np.mean(b['sw']):.2f}, ctrl={np.mean(b['ctrl']):.2f}) | MB={np.mean(tr_summary[m_key]):.2f}")
+        print(f"  {m_key:12s} 6-scene mean: tot={np.mean(b['tot']):.2f} (fe={np.mean(b['fe']):.2f}, pb={np.mean(b['pb']):.2f}, comm={np.mean(b['comm']):.2f}, be={np.mean(b['be']):.2f}, sw={np.mean(b['sw']):.2f}, ctrl={np.mean(b['ctrl']):.2f}) | MB={np.mean(tr_summary[m_key]):.2f}")
     print(f"  Lower bound 6-scene mean: {np.mean(tr_summary['lb']):.2f} MB (FlowGS/LB = {np.mean(tr_summary['flowgs'])/np.mean(tr_summary['lb']):.2f}x)")
-    print(f"  FlowGS traffic reduction vs Grendel={(1-np.mean(tr_summary['flowgs'])/np.mean(tr_summary['grendel']))*100:.1f}%, vs Retina={(1-np.mean(tr_summary['flowgs'])/np.mean(tr_summary['retinags']))*100:.1f}%")
-    print(f"  Garden FlowGS vs Grendel traffic: {(1-tr_summary['flowgs'][1]/tr_summary['grendel'][1])*100:.1f}% ({tr_summary['grendel'][1]:.2f} -> {tr_summary['flowgs'][1]:.2f} MB)")
+    print(f"  FlowGS traffic reduction vs Grendel-Hist={(1-np.mean(tr_summary['flowgs'])/np.mean(tr_summary['grendel_hist']))*100:.1f}%, vs Retina={(1-np.mean(tr_summary['flowgs'])/np.mean(tr_summary['retinags']))*100:.1f}%")
+    print(f"  Garden FlowGS vs Grendel-Hist traffic: {(1-tr_summary['flowgs'][1]/tr_summary['grendel_hist'][1])*100:.1f}% ({tr_summary['grendel_hist'][1]:.2f} -> {tr_summary['flowgs'][1]:.2f} MB)")
     print(f"  DrJohn FlowGS vs Retina traffic:  {(1-tr_summary['flowgs'][5]/tr_summary['retinags'][5])*100:.1f}% ({tr_summary['retinags'][5]:.2f} -> {tr_summary['flowgs'][5]:.2f} MB)")
 
     print("\n=== 6.3 ABLATION (FIG 10) ===")

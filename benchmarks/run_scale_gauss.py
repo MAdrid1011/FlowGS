@@ -1,4 +1,3 @@
-import os
 #!/usr/bin/env python3
 """
 FlowGS Scene-Scale (Gaussian Count) Scaling Benchmark on Jetson AGX Orin 64GB.
@@ -16,6 +15,7 @@ import argparse
 import gc
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -103,35 +103,44 @@ def main():
 
                 s128_np, tree128, s2n128_np, _ = build_kdtree_microshards(means_np, M=128, N=N)
                 s16_np, tree16, s2n16_np, _ = build_kdtree_microshards(means_np, M=16, N=N)
+                rng_u = np.random.default_rng(42)
+                s_unif_np = (rng_u.permutation(n_gauss) % N).astype(np.int32)
                 del means_np
                 s128_g = torch.from_numpy(s128_np).cuda()
                 s2n128_g = torch.from_numpy(s2n128_np).cuda()
                 s16_g = torch.from_numpy(s16_np).cuda()
                 s2n16_g = torch.from_numpy(s2n16_np).cuda()
+                s_unif_g = torch.from_numpy(s_unif_np).cuda()
+                s2n_unif_g = torch.arange(N, dtype=torch.long, device="cuda")
 
-                _ = project_view(m, q, s, sh, sh_deg, views[0][0], 1920)
+                for _ in range(2):
+                    _ = project_view(m, q, s, sh, sh_deg, views[0][0], 1920)
                 torch.cuda.synchronize()
 
                 res_by_m = {"flowgs": [], "grendel": [], "retinags": []}
                 for cam, _ in views:
+                    _ = project_view(m, q, s, sh, sh_deg, cam, 1920)
                     pv = project_view(m, q, s, sh, sh_deg, cam, 1920)
                     raw_cnt = pv["tcounts"].cpu().numpy().astype(np.float64)
                     own_2d = hybrid_2d_base_partition(np.maximum(raw_cnt.reshape(pv["th_n"], pv["tw"]), 1.0), N)
                     own_st = static_grid_owners(pv["th_n"], pv["tw"], N)
 
                     for m_name, M_val, s_ids_g, s2n_g, tree, own_np, mode, W_val, ap, sk, of in [
-                        ("flowgs",   128, s128_g, s2n128_g, tree128, own_2d, "amortized",  4, True,  True,  True),
-                        ("grendel",   16, s16_g,  s2n16_g,  tree16,  own_2d, "splat_only", 1, False, False, False),
-                        ("retinags",  16, s16_g,  s2n16_g,  tree16,  own_st, "patch_only", 1, False, False, False),
+                        ("flowgs",   128, s128_g,   s2n128_g,   tree128, own_2d, "amortized",  4, True,  True,  True),
+                        ("grendel",   16, s_unif_g, s2n_unif_g, None,    own_2d, "splat_only", 1, False, False, False),
+                        ("retinags",  16, s16_g,    s2n16_g,    tree16,  own_st, "patch_only", 1, False, False, False),
                     ]:
                         g_sh = s_ids_g[pv["fid"].long()].long()
                         fe_cnt = torch.bincount(s2n_g[s_ids_g[pv["vmask"]].long()], minlength=N).cpu().numpy().astype(np.float64)
                         _, fe_r = stall_and_ratio(fe_cnt)
-                        bsp_ord = bsp_front_to_back_order(tree, pv["cam_pos_np"])
-                        bsp_rk_np = np.zeros(M_val, dtype=np.int32)
-                        for rk, sid_i in enumerate(bsp_ord):
-                            bsp_rk_np[sid_i] = rk
-                        bsp_rk = torch.from_numpy(bsp_rk_np).cuda()
+                        if tree is None:
+                            bsp_rk = torch.arange(M_val, dtype=torch.int32, device="cuda")
+                        else:
+                            bsp_ord = bsp_front_to_back_order(tree, pv["cam_pos_np"])
+                            bsp_rk_np = np.zeros(M_val, dtype=np.int32)
+                            for rk, sid_i in enumerate(bsp_ord):
+                                bsp_rk_np[sid_i] = rk
+                            bsp_rk = torch.from_numpy(bsp_rk_np).cuda()
                         r = run_multistage_config(
                             ext=ext, cfg_single=cfg1, cfg_multi=cfgN,
                             H=pv["H"], W=pv["W"], tw=pv["tw"], th_n=pv["th_n"], ntiles=pv["ntiles"],
@@ -175,7 +184,7 @@ def main():
 
                 if fac > 1:
                     del m, q, s, o, sh
-                del s128_g, s2n128_g, s16_g, s2n16_g
+                del s128_g, s2n128_g, s16_g, s2n16_g, s_unif_g, s2n_unif_g
                 gc.collect()
                 torch.cuda.empty_cache()
 

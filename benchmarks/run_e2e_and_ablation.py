@@ -1,4 +1,3 @@
-import os
 #!/usr/bin/env python3
 """
 FlowGS Full Real-Silicon Evaluation Driver (Table I, Table II, Table III, Fig. 8, Fig. 9, Fig. 10, Fig. 11).
@@ -18,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -79,6 +79,8 @@ def run_multistage_config(
     eps: float = 1e-4,
     b_splat: float = 48.0,
     b_patch: float = 2048.0,
+    patch_dtype: torch.dtype = torch.float16,
+    audit_overselection: bool = False,
 ):
     N = cfg_single.num_nodes
     dev = fid.device
@@ -116,6 +118,7 @@ def run_multistage_config(
         num_nodes=N, b_splat=b_splat, b_patch=b_patch,
         selection_mode=selection_mode, use_interval_split=use_interval_split,
         is_first_stage=1, state_rgba=state_rgba, out_rgb=out_rgb,
+        patch_dtype=patch_dtype, audit_overselection=audit_overselection,
     )
 
     t_w0_np = st0["tile_Tmax"].cpu().numpy().astype(np.float64)
@@ -145,6 +148,7 @@ def run_multistage_config(
             num_nodes=N, b_splat=b_splat, b_patch=b_patch,
             selection_mode=selection_mode, use_interval_split=use_interval_split,
             is_first_stage=0, state_rgba=state_rgba, out_rgb=out_rgb,
+            patch_dtype=patch_dtype, audit_overselection=audit_overselection,
         )
         stages_out.append(st1)
         stage_be_loads.append(np.bincount(own_base_np, weights=st1["tile_cycles"].cpu().numpy().astype(np.float64), minlength=N).astype(np.float64))
@@ -251,6 +255,7 @@ def run_multistage_config(
                 num_nodes=N, b_splat=b_splat, b_patch=b_patch,
                 selection_mode=selection_mode, use_interval_split=use_interval_split,
                 is_first_stage=0, state_rgba=state_rgba, out_rgb=out_rgb,
+                patch_dtype=patch_dtype, audit_overselection=audit_overselection,
             )
             cyc_s = st_s["tile_cycles"].cpu().numpy().astype(np.float64)
             actual_far_cyc += cyc_s
@@ -298,6 +303,10 @@ def run_multistage_config(
     theo_min_mb = sum(st["theoretical_min_mb"] for st in stages_out)
     fb_cnt = sum(st["fallback_isect_count"] for st in stages_out)
     cand_cnt = sum(st["patch_cand_isect_count"] for st in stages_out)
+    over_grp = sum(st.get("overselect_groups", 0) for st in stages_out)
+    tot_rem_grp = sum(st.get("total_remote_groups", 0) for st in stages_out)
+    over_exc_bytes = sum(st.get("overselect_excess_bytes", 0.0) for st in stages_out)
+    tile_cycles_total = sum(st["tile_cycles"].cpu().numpy().astype(np.float64) for st in stages_out)
 
     # Prediction correlation R^2 on Stage-0 active tiles (for Fig. 11(b))
     act = (~skip_bitmap) & (actual_far_cyc > 0)
@@ -324,9 +333,20 @@ def run_multistage_config(
 
     return {
         "out_rgb": out_rgb,
+        "tile_cycles_total": tile_cycles_total,
+        "stages_out": stages_out,
+        "stage_be_loads": stage_be_loads,
+        "ret_donors": ret_donors,
+        "ret_helpers": ret_helpers,
+        "t_merge_ms": float(t_merge_ms),
         "total_bytes_mb": float(total_bytes_mb),
         "theoretical_min_mb": float(theo_min_mb),
         "fallback_pct": float(fb_cnt / max(1, cand_cnt) * 100.0),
+        "overselect_groups": int(over_grp),
+        "total_remote_groups": int(tot_rem_grp),
+        "overselect_group_pct": float(over_grp / max(1, tot_rem_grp) * 100.0),
+        "overselect_excess_mb": float(over_exc_bytes / 1e6),
+        "overselect_excess_pct": float(over_exc_bytes / max(1.0, total_bytes_mb * 1e6) * 100.0),
         "w0_dead_tile_pct": w0_dead_pct,
         "cancelled_isect_pct": cancelled_pct,
         "be_stall_pct": be_stall_pct,
@@ -398,11 +418,19 @@ def main():
         shard_ids_sl = torch.from_numpy(s_ids_sl_np).cuda()
         shard_to_node_sl = torch.from_numpy(s2n_sl_np).cuda()
 
+        # Uniform 3D Gaussian placement across N GPUs for Grendel-GS (ICLR '25) and Fine-Grained LPT
+        rng_unif = np.random.default_rng(42)
+        s_ids_unif_np = (rng_unif.permutation(n_gauss) % args.N).astype(np.int32)
+        shard_ids_unif = torch.from_numpy(s_ids_unif_np).cuda()
+        shard_to_node_unif = torch.arange(args.N, dtype=torch.long, device="cuda")
+        bsp_rank_unif = torch.arange(args.N, dtype=torch.int32, device="cuda")
+
         views = load_test_views(sdir, max_views=args.max_views if args.max_views > 0 else None)
         print(f"\n=== Scene: {scene} | G={n_gauss/1e6:.2f}M ({fp32_gb:.2f} GB) | Views={len(views)} | KD={kd_build_s:.2f}s ===", flush=True)
 
         view_records = []
         W_ref, H_ref, ntiles_ref = 0, 0, 0
+        prev_grendel_tile_cyc = None
 
         for vi, (cam, gt_path) in enumerate(views):
             vm, Kmat, W, H = cam_to_viewmat_K(cam, target_w=args.target_w)
@@ -442,8 +470,15 @@ def main():
                     depths[0].contiguous(), vmask, off, fid, ref_rgb[0].clamp(0.0, 1.0), cam_pos_np,
                 )
 
+            # Warm up caching allocator & GPU boost clock before steady-state single-view timing
             if vi == 0:
+                _w = torch.randn(1024, 1024, device="cuda")
+                for _ in range(10):
+                    _w = _w @ _w
+                    _w = _w / (_w.norm() + 1e-6)
+                del _w
                 _ = run_single_orin()
+            _ = run_single_orin()
             t_fe_1gpu, t_be_1gpu, m2d, con, col, dep, vmask, off, fid, ref_img, cam_pos_np = run_single_orin()
             t_single_ms = float(t_fe_1gpu + t_be_1gpu)
 
@@ -453,12 +488,15 @@ def main():
             itiles = torch.repeat_interleave(torch.arange(ntiles, device="cuda"), tcounts)
             g_shard = shard_ids[fid.long()].long()
             g_shard_sl = shard_ids_sl[fid.long()].long()
+            g_shard_unif = shard_ids_unif[fid.long()].long()
 
-            # Frontend balance under interleaved micro-shards vs N-shards
+            # Frontend balance under interleaved micro-shards vs N-shards vs Grendel uniform placement
             fe_cnt_m = torch.bincount(shard_to_node[shard_ids[vmask].long()], minlength=args.N).cpu().numpy().astype(np.float64)
             _, fe_ratio_m = stall_and_ratio(fe_cnt_m)
             fe_cnt_sl = torch.bincount(shard_to_node_sl[shard_ids_sl[vmask].long()], minlength=args.N).cpu().numpy().astype(np.float64)
             _, fe_ratio_sl = stall_and_ratio(fe_cnt_sl)
+            fe_cnt_unif = torch.bincount(shard_to_node_unif[shard_ids_unif[vmask].long()], minlength=args.N).cpu().numpy().astype(np.float64)
+            _, fe_ratio_unif = stall_and_ratio(fe_cnt_unif)
 
             # BSP front-to-back order pi(o)
             bsp_order = bsp_front_to_back_order(tree, cam_pos_np)
@@ -477,6 +515,10 @@ def main():
             raw_tile_cnt = tcounts.cpu().numpy().astype(np.float64)
             own_static = static_grid_owners(th_n, tw, args.N)
             own_count2d = hybrid_2d_base_partition(np.maximum(raw_tile_cnt.reshape(th_n, tw), 1.0), args.N)
+            if prev_grendel_tile_cyc is not None and len(prev_grendel_tile_cyc) == ntiles:
+                own_hist2d = hybrid_2d_base_partition(np.maximum(prev_grendel_tile_cyc.reshape(th_n, tw), 1.0), args.N)
+            else:
+                own_hist2d = own_count2d
             own_lpt = lpt_tile_owners(raw_tile_cnt, args.N)
 
             # FlowGS Hybrid 2D Base Partition (Sec 5.1: exact amortized n_splat + gamma * n_patch + tile base)
@@ -506,31 +548,54 @@ def main():
                 beta=args.beta, gamma=args.gamma,
             )
 
-            # 1) RetinaGS (Sort-Last: N spatial shards, patch-only, 1 stage serialized)
+            # 1) RetinaGS (Sort-Last: N spatial shards, FP16 patch-only, 1 stage serialized)
             res_retinags = run_multistage_config(
                 **common_kw, g_shard=g_shard_sl, shard_to_node=shard_to_node_sl, bsp_rank=bsp_rank_sl,
                 own_base_np=own_static, fe_ratio=fe_ratio_sl, M=args.N,
                 num_stages=1, selection_mode="patch_only", use_interval_split=False,
                 async_pipeline=False, enable_skip=False, enable_offload=False,
             )
-            # 2) Grendel-GS Static 4x4 (Sort-Middle pure splat)
-            res_grendel_static = run_multistage_config(
+            # 1b) RetinaGS FP32-patch audit (isolates coarse-shard interleaving vs FP16 quantization)
+            res_retinags_fp32 = run_multistage_config(
                 **common_kw, g_shard=g_shard_sl, shard_to_node=shard_to_node_sl, bsp_rank=bsp_rank_sl,
                 own_base_np=own_static, fe_ratio=fe_ratio_sl, M=args.N,
+                num_stages=1, selection_mode="patch_only", use_interval_split=False,
+                async_pipeline=False, enable_skip=False, enable_offload=False,
+                patch_dtype=torch.float32,
+            )
+            # 2) Grendel-GS Static 4x4 (Sort-Middle uniform 3D placement + static 4x4 2D pure splat)
+            res_grendel_static = run_multistage_config(
+                **common_kw, g_shard=g_shard_unif, shard_to_node=shard_to_node_unif, bsp_rank=bsp_rank_unif,
+                own_base_np=own_static, fe_ratio=fe_ratio_unif, M=args.N,
                 num_stages=1, selection_mode="splat_only", use_interval_split=False,
                 async_pipeline=False, enable_skip=False, enable_offload=False,
             )
-            # 3) Grendel-GS Count-2D (B0 baseline in ablation)
+            # 3) Grendel-GS Count-2D (B0 baseline: uniform 3D placement + oracle per-view Count-2D)
             res_grendel = run_multistage_config(
-                **common_kw, g_shard=g_shard_sl, shard_to_node=shard_to_node_sl, bsp_rank=bsp_rank_sl,
-                own_base_np=own_count2d, fe_ratio=fe_ratio_sl, M=args.N,
+                **common_kw, g_shard=g_shard_unif, shard_to_node=shard_to_node_unif, bsp_rank=bsp_rank_unif,
+                own_base_np=own_count2d, fe_ratio=fe_ratio_unif, M=args.N,
                 num_stages=1, selection_mode="splat_only", use_interval_split=False,
                 async_pipeline=False, enable_skip=False, enable_offload=False,
             )
-            # 4) Fine-Grained LPT (Sort-Middle tile scatter)
+            # 3b) Grendel-GS Hist-2D (uniform 3D placement + previous-view measured cycle 2D bisection)
+            res_grendel_hist = run_multistage_config(
+                **common_kw, g_shard=g_shard_unif, shard_to_node=shard_to_node_unif, bsp_rank=bsp_rank_unif,
+                own_base_np=own_hist2d, fe_ratio=fe_ratio_unif, M=args.N,
+                num_stages=1, selection_mode="splat_only", use_interval_split=False,
+                async_pipeline=False, enable_skip=False, enable_offload=False,
+            )
+            prev_grendel_tile_cyc = res_grendel_hist["tile_cycles_total"]
+            # 4) Fine-Grained LPT (Sort-Middle uniform 3D placement + LPT tile scatter)
             res_lpt = run_multistage_config(
-                **common_kw, g_shard=g_shard_sl, shard_to_node=shard_to_node_sl, bsp_rank=bsp_rank_sl,
-                own_base_np=own_lpt, fe_ratio=fe_ratio_sl, M=args.N,
+                **common_kw, g_shard=g_shard_unif, shard_to_node=shard_to_node_unif, bsp_rank=bsp_rank_unif,
+                own_base_np=own_lpt, fe_ratio=fe_ratio_unif, M=args.N,
+                num_stages=1, selection_mode="splat_only", use_interval_split=False,
+                async_pipeline=False, enable_skip=False, enable_offload=False,
+            )
+            # 4b) Ablation +Interleave-Only (decouples M=128 interleaved KD-Tree from hybrid representation)
+            res_b0_interleave = run_multistage_config(
+                **common_kw, g_shard=g_shard, shard_to_node=shard_to_node, bsp_rank=bsp_rank,
+                own_base_np=own_count2d, fe_ratio=fe_ratio_m, M=args.M,
                 num_stages=1, selection_mode="splat_only", use_interval_split=False,
                 async_pipeline=False, enable_skip=False, enable_offload=False,
             )
@@ -570,20 +635,32 @@ def main():
                 async_pipeline=True, enable_skip=True, enable_offload=True,
                 patch_first=False, offload_frac=args.offload_frac,
             )
-            # 10) FlowGS Full (M1 + M2 Patch-First 1-Hop Offload)
+            # 10) FlowGS Full (M1 + M2 Patch-First 1-Hop Offload + Eq.(3) over-selection audit)
             res_flowgs = run_multistage_config(
                 **common_kw, g_shard=g_shard, shard_to_node=shard_to_node, bsp_rank=bsp_rank,
                 own_base_np=own_count2d, fe_ratio=fe_ratio_m, M=args.M,
                 num_stages=args.W, selection_mode="amortized", use_interval_split=True,
                 async_pipeline=True, enable_skip=True, enable_offload=True,
                 patch_first=True, offload_frac=args.offload_frac,
+                audit_overselection=True,
+            )
+            # 10b) FlowGS FP32-patch audit (isolates cross-stage/intra-stage depth ordering vs FP16 quantization)
+            res_flowgs_fp32 = run_multistage_config(
+                **common_kw, g_shard=g_shard, shard_to_node=shard_to_node, bsp_rank=bsp_rank,
+                own_base_np=own_count2d, fe_ratio=fe_ratio_m, M=args.M,
+                num_stages=args.W, selection_mode="amortized", use_interval_split=True,
+                async_pipeline=True, enable_skip=True, enable_offload=True,
+                patch_first=True, offload_frac=args.offload_frac,
+                patch_dtype=torch.float32,
             )
 
-            # Quality evaluation against GT & Single-Orin FP32 Reference
+            # Quality evaluation against GT & Single-Orin FP32 Reference (separating ordering vs FP16 error)
             gt_img = load_gt_tensor(gt_path, W, H)
             qual = {
                 "flowgs_vs_ref_psnr": compute_psnr(res_flowgs["out_rgb"], ref_img),
+                "flowgs_fp32_vs_ref_psnr": compute_psnr(res_flowgs_fp32["out_rgb"], ref_img),
                 "retinags_vs_ref_psnr": compute_psnr(res_retinags["out_rgb"], ref_img),
+                "retinags_fp32_vs_ref_psnr": compute_psnr(res_retinags_fp32["out_rgb"], ref_img),
                 "grendel_vs_ref_psnr": compute_psnr(res_grendel["out_rgb"], ref_img),
             }
             if gt_img is not None:
@@ -591,15 +668,18 @@ def main():
                     ("ref", ref_img),
                     ("grendel", res_grendel["out_rgb"]),
                     ("retinags", res_retinags["out_rgb"]),
+                    ("retinags_fp32", res_retinags_fp32["out_rgb"]),
                     ("flowgs", res_flowgs["out_rgb"]),
+                    ("flowgs_fp32", res_flowgs_fp32["out_rgb"]),
                 ]:
                     qual[f"{tag}_gt_psnr"] = compute_psnr(img, gt_img)
                     qual[f"{tag}_gt_ssim"] = compute_ssim(img, gt_img)
-                    if lpips_eval.available:
+                    if lpips_eval.available and tag in ("ref", "grendel", "retinags", "flowgs"):
                         qual[f"{tag}_gt_lpips"] = lpips_eval(img, gt_img)
 
+            _DROP_KEYS = {"out_rgb", "tile_cycles_total", "stages_out", "stage_be_loads", "ret_donors", "ret_helpers", "t_merge_ms"}
             def slim(d):
-                return {k: v for k, v in d.items() if k != "out_rgb"}
+                return {k: v for k, v in d.items() if k not in _DROP_KEYS}
 
             view_records.append({
                 "view_idx": vi,
@@ -607,12 +687,17 @@ def main():
                 "single_orin_ms": t_single_ms,
                 "single_orin_fe_ms": float(t_fe_1gpu),
                 "single_orin_be_ms": float(t_be_1gpu),
+                "fe_ratio_unif": float(fe_ratio_unif),
+                "fe_ratio_m128": float(fe_ratio_m),
+                "fe_ratio_sl16": float(fe_ratio_sl),
                 "quality": qual,
                 "methods": {
                     "retinags": slim(res_retinags),
                     "grendel_static": slim(res_grendel_static),
                     "grendel": slim(res_grendel),
+                    "grendel_hist": slim(res_grendel_hist),
                     "lpt": slim(res_lpt),
+                    "b0_interleave": slim(res_b0_interleave),
                     "m1_raw": slim(res_m1_raw),
                     "m1_amort": slim(res_m1_amort),
                     "m1_pipe": slim(res_m1_pipe),

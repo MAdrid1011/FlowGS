@@ -1,6 +1,6 @@
 # FlowGS
 
-**FlowGS** is a depth-staged heterogeneous dataflow rendering system for distributed 3D Gaussian Splatting (3DGS) on homogeneous 10GbE edge GPU clusters. Centered on offline interleaved KD-Tree micro-sharding and ordered depth stages, FlowGS co-designs **Adaptive Hybrid Dataflow** and **Transmittance-Aware Dynamic Scheduling** to eliminate fixed-granularity wire redundancy and early-termination synchronization stalls while preserving FP32-level rendering fidelity.
+**FlowGS** is a depth-staged heterogeneous dataflow rendering system for distributed 3D Gaussian Splatting (3DGS) on homogeneous 10GbE edge GPU clusters. Centered on offline interleaved KD-Tree micro-sharding and strict view-depth quantile stages, FlowGS co-designs **Adaptive Hybrid Dataflow** and **Transmittance-Aware Dynamic Scheduling** to eliminate fixed-granularity wire redundancy and early-termination synchronization stalls while preserving FP32-level rendering fidelity.
 
 ---
 
@@ -9,27 +9,30 @@
 ```text
 FlowGS/
 ├── csrc/
-│   ├── hybrid_compositor.cu       # Custom CUDA kernels: FP16 pre-blend, 1-bit dedup unified rasterizer, associative merge
+│   ├── hybrid_compositor.cu       # Custom CUDA kernels: FP16/FP32 pre-blend, 1-bit dedup unified rasterizer, associative merge
 │   └── build_ext.py               # JIT CUDA C++ extension builder
 ├── flowgs/
 │   ├── io_utils.py                # PLY & test-view loaders, PSNR / SSIM / VGG-LPIPS metrics
 │   ├── kd_partition.py            # Offline balanced 3D KD-Tree, subtree interleaving, O(M) visibility order
-│   ├── amortized_selector.py      # Cross-tile amortized byte-cost model & narrow-interval exact fallback
-│   ├── stage_pipeline.py          # Equal-work prefix-sum depth staging & unified hybrid rasterizer driver
+│   ├── amortized_selector.py      # Cross-tile amortized byte-cost heuristic & narrow-interval exact fallback
+│   ├── stage_pipeline.py          # View-depth quantile stage runner, unified hybrid rasterizer & wire over-selection audit
 │   ├── transmittance_sched.py     # Hybrid 2D base partition, Stage-0 hardware T_max model, Patch-First offload
 │   └── cluster_model.py           # Calibrated multi-node 3-stage asynchronous pipeline timing model
 ├── benchmarks/
+│   ├── run_cluster_distributed.py # Multi-node (e.g., 16-node AGX Orin) torchrun distributed rendering & evaluation driver
+│   ├── validate_multinode_cluster.py # N-node switched-Ethernet all-to-all mesh protocol & model validation harness
 │   ├── calib_multinode_net.py     # Live LAN Jetson multi-board 2 KB patch transfer & associative merge verification
-│   ├── run_e2e_and_ablation.py    # 6-scene 138-view E2E performance, quality, breakdown, ablation & mechanism analysis
+│   ├── run_e2e_and_ablation.py    # 6-scene 138-view E2E performance, quality (FP16/FP32), breakdown, ablation & audits
 │   ├── run_sens_and_scale.py      # Strong scaling (4-32 nodes), bandwidth (5-40 GbE), resolution (HD-4K) & sensitivity
 │   ├── run_scale_gauss.py         # 1x-8x Gaussian-count scaling (up to 49.1M Gaussians / 11.58 GB FP32)
 │   ├── run_overhead_scaling.py    # Memory, runtime sync+merge, and offline KD-Tree asymptotic overhead benchmarks
-│   ├── export_golden_csvs.py      # Export paper Figs. 9-13 CSV datasets
-│   └── export_sens_scale_csvs.py  # Export paper Figs. 14-19 CSV datasets
+│   ├── export_golden_csvs.py      # Export paper E2E, quality, breakdown, ablation & mechanism CSV datasets
+│   └── export_sens_scale_csvs.py  # Export paper scalability & sensitivity CSV datasets
 ├── scripts/
-│   ├── kick_the_tires.sh          # Fast (~3 min) smoke test (Bicycle, 4 views)
+│   ├── kick_the_tires.sh          # Fast (~3 min) single-Orin smoke test (Bicycle, 4 views)
+│   ├── run_cluster_16node.sh      # 16-node Jetson AGX Orin 64GB torchrun launcher
 │   └── reproduce_all.sh           # Full 6-scene 138-view reproduction suite
-├── results/                       # Pre-recorded real Jetson AGX Orin 64GB JSON & CSV evaluation artifacts
+├── results/                       # Recorded Jetson AGX Orin 64GB JSON & CSV evaluation artifacts
 ├── Makefile
 ├── requirements.txt
 └── LICENSE
@@ -37,40 +40,49 @@ FlowGS/
 
 ## Hardware & Software Requirements
 
-- **Edge GPU Platform**: NVIDIA Jetson AGX Orin 64GB (MAXN mode, locked 1.30 GHz GPU clock)
-- **Software Stack**: CUDA 12/13, PyTorch >= 2.4, `gsplat==1.5.3`, Python 3.10+
+- **Edge GPU Cluster**: Up to 16 homogeneous NVIDIA Jetson AGX Orin 64GB nodes (MAXN mode, locked 1.30 GHz GPU clock) interconnected over switched 10GbE Ethernet; single-node or 2-node functional reproduction is also supported on 1--2 Jetson AGX Orin devices.
+- **Software Stack**: CUDA 12/13, PyTorch >= 2.4 (`torch.distributed` / `torchrun`), `gsplat==1.5.3`, Python 3.10+.
 - **Datasets**: Standard 30k-iteration pretrained 3DGS checkpoints (`bicycle`, `garden`, `stump`, `treehill`, `flowers`, `drjohnson` from Mip-NeRF 360 and Deep Blending) placed under `$FLOWGS_DATA_ROOT/<scene>/` with `point_cloud.ply`, `cameras.json`, and `gt/`.
 
 ## Quick Start
 
 ```bash
-# 1. Install Python dependencies and build the custom CUDA C++ extension
+# 1. Lock clocks on Jetson AGX Orin, install dependencies, and build the custom CUDA extension
+sudo nvpmodel -m 0 && sudo jetson_clocks
 pip install -r requirements.txt
 make build
 
-# 2. Fast artifact smoke test (~3 min on Jetson AGX Orin 64GB)
+# 2. Fast artifact smoke test (~3 min on a single Jetson AGX Orin 64GB)
 make kick-the-tires DATA_ROOT=/path/to/3dgs_scenes
 
-# 3. Full 6-scene (138 views) evaluation, scaling, sensitivity, and overhead reproduction
+# 3. Local multi-rank distributed smoke test (verifies torchrun distributed execution on 1 Orin)
+make cluster-smoke DATA_ROOT=/path/to/3dgs_scenes
+
+# 4. Full 16-node Jetson AGX Orin 10GbE cluster execution (run on each node rank 0..15)
+NNODES=16 NODE_RANK=<r> MASTER_ADDR=<RANK0_IP> make cluster-run DATA_ROOT=/path/to/3dgs_scenes
+
+# 5. Full 6-scene (138 views) single-node / calibrated reproduction & CSV export
 make reproduce DATA_ROOT=/path/to/3dgs_scenes
-make scale-gauss DATA_ROOT=/path/to/3dgs_scenes
-make overhead DATA_ROOT=/path/to/3dgs_scenes
-
-# 4. Export all figure CSV tables from recorded JSON artifacts
-make export-csv
 ```
 
-## Multi-Node LAN Verification
+## Multi-Node Switched-Ethernet Verification
 
-On the peer receiver node:
+For N-node all-to-all mesh protocol verification (`(N-1)`-to-1 incast, 4-stage async overlap, binomial-tree sync, and 1-hop 2 KB patch return):
 ```bash
+# Run on each rank r in 0..N-1 with identical --peers list:
+python3 benchmarks/validate_multinode_cluster.py \
+  --rank <r> --peers <IP0>:29600,<IP1>:29600,... \
+  --data_root $FLOWGS_DATA_ROOT \
+  --out results/multinode_cluster_validation.json
+```
+
+For pairwise 2-board Jetson LAN calibration and CUDA associative merge precision check:
+```bash
+# Receiver node:
 python3 benchmarks/calib_multinode_net.py --role server --port 29580
-```
-On the donor sender node:
-```bash
+# Sender node:
 python3 benchmarks/calib_multinode_net.py --role client --host <PEER_IP> --port 29580
 ```
-Verifies cross-board 2 KB FP16 patch transfer and CUDA associative merging (`max RGB error = 1.19e-7`, `transmittance error = 0.0`) and measures effective Ethernet utilization (`86.5%` at 1 MB payload).
 
 ## License
 

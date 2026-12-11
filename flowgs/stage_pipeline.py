@@ -67,6 +67,8 @@ def run_depth_stage(
     is_first_stage: int = 1,
     state_rgba: torch.Tensor | None = None,
     out_rgb: torch.Tensor | None = None,
+    patch_dtype: torch.dtype = torch.float16,
+    audit_overselection: bool = False,
 ):
     """Execute one depth stage on real CUDA silicon (Selection -> Pre-blend -> Unified Hybrid Rasterizer)."""
     dev = fid_w.device
@@ -75,11 +77,15 @@ def run_depth_stage(
             "bytes_mb": 0.0,
             "tx_bytes_per_node": np.zeros(num_nodes, dtype=np.float64),
             "rx_bytes_per_node": np.zeros(num_nodes, dtype=np.float64),
+            "pair_bytes_matrix": np.zeros((num_nodes, num_nodes), dtype=np.float64),
             "num_patches": 0,
             "n_rem_splats": 0,
             "fallback_isect_count": 0,
             "patch_cand_isect_count": 0,
             "theoretical_min_mb": 0.0,
+            "overselect_groups": 0,
+            "total_remote_groups": 0,
+            "overselect_excess_bytes": 0.0,
             "t_preblend_ms": 0.0,
             "t_rast_ms": 0.0,
             "tile_Tmax": torch.zeros(ntiles, dtype=torch.float32, device=dev),
@@ -103,6 +109,7 @@ def run_depth_stage(
     core_idx = torch.where(isect_in_core_patch)[0]
     tx_bytes = np.zeros(num_nodes, dtype=np.float64)
     rx_bytes = np.zeros(num_nodes, dtype=np.float64)
+    pair_bytes_matrix = np.zeros((num_nodes, num_nodes), dtype=np.float64)
 
     if core_idx.numel() > 0:
         core_grp = patch_group_ids[core_idx]
@@ -121,7 +128,7 @@ def run_depth_stage(
         patch_depths = depths[patch_splat_ids[first_pos].long()]
         patch_bsp_ranks = bsp_rank[patch_shard_ids]
 
-        patch_rgba_fp16 = torch.empty((num_patches, 256, 4), dtype=torch.float16, device=dev)
+        patch_rgba_fp16 = torch.empty((num_patches, 256, 4), dtype=patch_dtype, device=dev)
         patch_Tmax = torch.empty(num_patches, dtype=torch.float32, device=dev)
         patch_Tmean = torch.empty(num_patches, dtype=torch.float32, device=dev)
         patch_cycles = torch.empty(num_patches, dtype=torch.int64, device=dev)
@@ -144,14 +151,17 @@ def run_depth_stage(
 
         tx_bytes += torch.bincount(p_src_nodes, minlength=num_nodes).cpu().numpy().astype(np.float64) * b_patch
         rx_bytes += torch.bincount(p_dst_nodes, minlength=num_nodes).cpu().numpy().astype(np.float64) * b_patch
+        p_pair_cnt = torch.bincount(p_src_nodes * num_nodes + p_dst_nodes, minlength=num_nodes * num_nodes)
+        pair_bytes_matrix += p_pair_cnt.cpu().numpy().astype(np.float64).reshape(num_nodes, num_nodes) * b_patch
         rem_patch_per_tile = torch.bincount(patch_tile_ids.long(), minlength=ntiles).cpu().numpy().astype(np.float64)
     else:
         num_patches = 0
         t_preblend_ms = 0.0
         patch_tile_ids = torch.empty(0, dtype=torch.int32, device=dev)
+        patch_shard_ids = torch.empty(0, dtype=torch.long, device=dev)
         patch_depths = torch.empty(0, dtype=torch.float32, device=dev)
         patch_bsp_ranks = torch.empty(0, dtype=torch.int32, device=dev)
-        patch_rgba_fp16 = torch.empty((0, 256, 4), dtype=torch.float16, device=dev)
+        patch_rgba_fp16 = torch.empty((0, 256, 4), dtype=patch_dtype, device=dev)
         node_pb_cyc = np.zeros(num_nodes, dtype=np.float64)
         rem_patch_per_tile = np.zeros(ntiles, dtype=np.float64)
 
@@ -221,8 +231,59 @@ def run_depth_stage(
         n_rem_splats = int(uniq_pairs.numel())
         tx_bytes += torch.bincount(u_src, minlength=num_nodes).cpu().numpy().astype(np.float64) * b_splat
         rx_bytes += torch.bincount(u_dst, minlength=num_nodes).cpu().numpy().astype(np.float64) * b_splat
+        s_pair_cnt = torch.bincount(u_src * num_nodes + u_dst, minlength=num_nodes * num_nodes)
+        pair_bytes_matrix += s_pair_cnt.cpu().numpy().astype(np.float64).reshape(num_nodes, num_nodes) * b_splat
     else:
         n_rem_splats = 0
+
+    # Empirical Eq. (3) shared-splat over-selection audit per remote (shard m, dst_node j) group
+    overselect_groups = 0
+    total_remote_groups = 0
+    overselect_excess_bytes = 0.0
+    if audit_overselection and bool(is_remote.any().item()):
+        r_sh = g_shard_w[is_remote].long()
+        r_dst = tile_owner[itiles_w[is_remote]].long()
+        r_fid = fid_w[is_remote].long()
+        r_tile = itiles_w[is_remote].long()
+        r_kept = (~isect_in_core_patch[is_remote])
+
+        mj_key = r_sh * num_nodes + r_dst
+        uniq_mj, inv_mj = torch.unique(mj_key, return_inverse=True)
+        n_mj = int(uniq_mj.numel())
+        total_remote_groups = n_mj
+
+        # Pure splat bytes per (m, j): unique (m, j, fid) * b_splat
+        u_all_spl = torch.unique(inv_mj * (int(r_fid.max().item()) + 1) + r_fid)
+        pure_splat_b = torch.bincount(u_all_spl // (int(r_fid.max().item()) + 1), minlength=n_mj).float() * b_splat
+
+        # Pure patch bytes per (m, j): unique (m, j, tile) * b_patch
+        u_all_til = torch.unique(inv_mj * ntiles + r_tile)
+        pure_patch_b = torch.bincount(u_all_til // ntiles, minlength=n_mj).float() * b_patch
+
+        # Actual kept remote splat bytes per (m, j)
+        if bool(r_kept.any().item()):
+            inv_kept = inv_mj[r_kept]
+            fid_kept = r_fid[r_kept]
+            u_kept_spl = torch.unique(inv_kept * (int(r_fid.max().item()) + 1) + fid_kept)
+            act_splat_b = torch.bincount(u_kept_spl // (int(r_fid.max().item()) + 1), minlength=n_mj).float() * b_splat
+        else:
+            act_splat_b = torch.zeros(n_mj, dtype=torch.float32, device=dev)
+
+        # Actual patch bytes per (m, j)
+        act_patch_b = torch.zeros(n_mj, dtype=torch.float32, device=dev)
+        if num_patches > 0:
+            p_mj = patch_shard_ids.long() * num_nodes + tile_owner[patch_tile_ids.long()].long()
+            p_pos = torch.searchsorted(uniq_mj, p_mj)
+            valid_p = (p_pos < n_mj) & (uniq_mj[p_pos.clamp(max=n_mj - 1)] == p_mj)
+            if bool(valid_p.any().item()):
+                act_patch_b = torch.bincount(p_pos[valid_p], minlength=n_mj).float() * b_patch
+
+        act_b = act_splat_b + act_patch_b
+        min_pure_b = torch.minimum(pure_splat_b, pure_patch_b)
+        excess = torch.clamp(act_b - min_pure_b, min=0.0)
+        over_mask = excess > 1e-3
+        overselect_groups = int(over_mask.sum().item())
+        overselect_excess_bytes = float(excess.sum().item())
 
     bytes_mb = (n_rem_splats * b_splat + num_patches * b_patch) / 1e6
     rem_splat_per_tile = torch.bincount(s_tiles, minlength=ntiles).cpu().numpy().astype(np.float64)
@@ -231,11 +292,15 @@ def run_depth_stage(
         "bytes_mb": bytes_mb,
         "tx_bytes_per_node": tx_bytes,
         "rx_bytes_per_node": rx_bytes,
+        "pair_bytes_matrix": pair_bytes_matrix,
         "num_patches": num_patches,
         "n_rem_splats": n_rem_splats,
         "fallback_isect_count": sel["fallback_isect_count"],
         "patch_cand_isect_count": sel["patch_cand_isect_count"],
         "theoretical_min_mb": sel["theoretical_min_mb"],
+        "overselect_groups": overselect_groups,
+        "total_remote_groups": total_remote_groups,
+        "overselect_excess_bytes": overselect_excess_bytes,
         "t_preblend_ms": t_preblend_ms,
         "t_rast_ms": t_rast_ms,
         "tile_Tmax": tile_Tmax,
