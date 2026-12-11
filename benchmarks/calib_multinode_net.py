@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Live Multi-Board Jetson Network Calibration & Associative Merge Verification (orin64 <-> orin32).
+Live Multi-Board Jetson AGX Orin Network Calibration & Associative Merge Verification.
 
 1) Measures real TCP/IP RTT startup latency alpha (us) and effective link throughput across
    FlowGS payload sizes (2 KB sync/return patch, 16 KB, 64 KB, 256 KB, 1 MB, 4 MB).
 2) Executes a real cross-board associative far-patch offload round-trip:
-   - Peer (orin32 / server) renders/packs a 2 KB FP16 far patch (C_far, T_far) for a tile
-     and sends it over Ethernet to Donor (orin64 / client).
-   - Donor (orin64 / client) merges the received 2 KB FP16 patch with its local GPU HBM
+   - Peer (Node 1 / server) renders/packs a 2 KB FP16 far patch (C_far, T_far) for a tile
+     and sends it over Ethernet to Donor (Node 0 / client).
+   - Donor (Node 0 / client) merges the received 2 KB FP16 patch with its local GPU HBM
      (C_0, T_0) via FlowGS CUDA `launch_associative_merge` and verifies exact numerical equivalence.
 """
 from __future__ import annotations
