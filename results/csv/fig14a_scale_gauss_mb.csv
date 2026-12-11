@@ -1,0 +1,13 @@
+group,label,Traffic (MB)
+Bicycle-1x,FlowGS Traffic,50.53
+Bicycle-2x,FlowGS Traffic,74.94
+Bicycle-4x,FlowGS Traffic,114.72
+Bicycle-8x,FlowGS Traffic,183.55
+Garden-1x,FlowGS Traffic,50.73
+Garden-2x,FlowGS Traffic,74.02
+Garden-4x,FlowGS Traffic,114.50
+Garden-8x,FlowGS Traffic,186.09
+DrJohnson-1x,FlowGS Traffic,38.88
+DrJohnson-2x,FlowGS Traffic,64.79
+DrJohnson-4x,FlowGS Traffic,104.56
+DrJohnson-8x,FlowGS Traffic,166.33

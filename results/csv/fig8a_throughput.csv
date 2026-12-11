@@ -1,0 +1,38 @@
+group,label,Throughput (FPS)
+__caption__,,(a) End-to-End Throughput Across 6 Scenes
+__hline__,60,60 FPS SLO (16.6 ms),left
+Bicycle,Single-Orin,13.10
+Bicycle,LPT,10.29
+Bicycle,RetinaGS,23.78
+Bicycle,Grendel-GS,29.65
+Bicycle,FlowGS,107.33
+Garden,Single-Orin,14.50
+Garden,LPT,18.07
+Garden,RetinaGS,32.67
+Garden,Grendel-GS,36.67
+Garden,FlowGS,114.70
+Stump,Single-Orin,21.28
+Stump,LPT,18.48
+Stump,RetinaGS,29.92
+Stump,Grendel-GS,38.26
+Stump,FlowGS,139.61
+Treehill,Single-Orin,24.33
+Treehill,LPT,23.67
+Treehill,RetinaGS,34.03
+Treehill,Grendel-GS,52.22
+Treehill,FlowGS,170.67
+Flowers,Single-Orin,26.13
+Flowers,LPT,25.63
+Flowers,RetinaGS,34.78
+Flowers,Grendel-GS,53.15
+Flowers,FlowGS,183.21
+DrJohn.,Single-Orin,23.82
+DrJohn.,LPT,21.55
+DrJohn.,RetinaGS,27.86
+DrJohn.,Grendel-GS,52.42
+DrJohn.,FlowGS,148.42
+GMean,Single-Orin,19.85
+GMean,LPT,18.85
+GMean,RetinaGS,30.25
+GMean,Grendel-GS,42.69
+GMean,FlowGS,141.35

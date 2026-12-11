@@ -1,0 +1,20 @@
+group,label,Traffic (MB/frame)
+__caption__,,(b) Cross-Node Traffic vs. Lower Bound
+Bicycle,RetinaGS,86.46
+Bicycle,Grendel-GS,76.44
+Bicycle,FlowGS,49.78
+Garden,RetinaGS,78.38
+Garden,Grendel-GS,86.90
+Garden,FlowGS,48.76
+Stump,RetinaGS,84.08
+Stump,Grendel-GS,44.85
+Stump,FlowGS,33.62
+Treehill,RetinaGS,78.56
+Treehill,Grendel-GS,41.93
+Treehill,FlowGS,31.75
+Flowers,RetinaGS,84.03
+Flowers,Grendel-GS,41.40
+Flowers,FlowGS,30.09
+DrJohn.,RetinaGS,90.24
+DrJohn.,Grendel-GS,24.20
+DrJohn.,FlowGS,24.21

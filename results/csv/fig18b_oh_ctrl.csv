@@ -1,0 +1,20 @@
+group,x,Ctrl+Merge (µs)
+__xlabel__,Nodes (N),
+__caption__,,(b) Ctrl & Merge
+__xscale__,linear,
+Bicycle,4,114.25
+Bicycle,8,138.05
+Bicycle,16,155.13
+Bicycle,32,207.87
+Garden,4,111.64
+Garden,8,125.34
+Garden,16,162.45
+Garden,32,186.88
+DrJohnson,4,113.27
+DrJohnson,8,146.68
+DrJohnson,16,143.78
+DrJohnson,32,178.46
+Asymptote,4,110.00
+Asymptote,8,135.00
+Asymptote,16,160.00
+Asymptote,32,185.00

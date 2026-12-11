@@ -1,0 +1,8 @@
+group,x,Med. Latency (ms),Traffic (MB)
+__xlabel__,Micro-Shards (M),,
+__caption__,,(a) Bicycle,
+,16,17.75,35.15
+,64,11.91,44.42
+,128,9.73,49.37
+,256,9.89,57.73
+,512,10.28,62.36

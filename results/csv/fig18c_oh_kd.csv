@@ -1,0 +1,20 @@
+group,x,Build Time (s)
+__xlabel__,Scene Scale,
+__caption__,,(c) Offline Build
+__xscale__,linear,
+Bicycle,2×,3.856
+Bicycle,4×,7.200
+Bicycle,6×,9.579
+Bicycle,8×,12.546
+Garden,2×,3.989
+Garden,4×,6.937
+Garden,6×,9.976
+Garden,8×,11.843
+DrJohnson,2×,2.138
+DrJohnson,4×,4.129
+DrJohnson,6×,5.427
+DrJohnson,8×,7.074
+Asymptote,2×,3.328
+Asymptote,4×,6.655
+Asymptote,6×,9.983
+Asymptote,8×,13.311

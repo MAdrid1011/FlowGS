@@ -1,0 +1,8 @@
+group,x,Med. Latency (ms),Traffic (MB)
+__xlabel__,Micro-Shards (M),,
+__caption__,,(b) Garden,
+,16,11.70,29.79
+,64,9.12,43.11
+,128,8.64,49.77
+,256,9.15,58.82
+,512,9.53,67.84

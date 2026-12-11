@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.so
+build/
+dist/
+*.egg-info/
+.DS_Store
+data/
+results/*.log
+results/verify_*.json
+results/kick_the_tires.json

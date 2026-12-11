@@ -1,0 +1,20 @@
+group,x,Memory (MB)
+__xlabel__,Nodes (N),
+__caption__,,(a) Node Memory
+__xscale__,linear,
+Bicycle,4,400.79
+Bicycle,8,219.89
+Bicycle,16,129.45
+Bicycle,32,84.38
+Garden,4,382.27
+Garden,8,210.14
+Garden,16,124.08
+Garden,32,81.19
+DrJohnson,4,239.41
+DrJohnson,8,138.96
+DrJohnson,16,88.73
+DrJohnson,32,63.77
+Asymptote,4,340.65
+Asymptote,8,189.50
+Asymptote,16,113.92
+Asymptote,32,76.13

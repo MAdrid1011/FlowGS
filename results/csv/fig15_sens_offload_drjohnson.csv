@@ -1,0 +1,9 @@
+group,x,P95 Latency (ms),Extra Traffic (%)
+__xlabel__,Offload Budget (%),,
+__caption__,,(c) DrJohnson,
+__interp__,,5,
+,0,15.25,0.00
+,2,14.44,12.78
+,5,14.31,17.02
+,10,15.04,18.81
+,20,15.07,19.38

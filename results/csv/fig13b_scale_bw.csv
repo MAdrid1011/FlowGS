@@ -1,0 +1,39 @@
+group,label,major_group,minor_group,Latency (ms)
+__caption__,,,,(b) Network Bandwidth Scaling
+__hline__,16.67,60 FPS,right,
+Bicycle-5,RetinaGS,Bicycle,5G,61.09
+Bicycle-5,Grendel-GS,Bicycle,5G,54.23
+Bicycle-5,FlowGS,Bicycle,5G,14.17
+Bicycle-10,RetinaGS,Bicycle,10G,44.21
+Bicycle-10,Grendel-GS,Bicycle,10G,35.03
+Bicycle-10,FlowGS,Bicycle,10G,9.75
+Bicycle-25,RetinaGS,Bicycle,25G,34.07
+Bicycle-25,Grendel-GS,Bicycle,25G,23.90
+Bicycle-25,FlowGS,Bicycle,25G,7.52
+Bicycle-40,RetinaGS,Bicycle,40G,31.58
+Bicycle-40,Grendel-GS,Bicycle,40G,21.13
+Bicycle-40,FlowGS,Bicycle,40G,7.15
+Garden-5,RetinaGS,Garden,5G,47.70
+Garden-5,Grendel-GS,Garden,5G,43.56
+Garden-5,FlowGS,Garden,5G,13.30
+Garden-10,RetinaGS,Garden,10G,31.32
+Garden-10,Grendel-GS,Garden,10G,27.22
+Garden-10,FlowGS,Garden,10G,8.61
+Garden-25,RetinaGS,Garden,25G,21.53
+Garden-25,Grendel-GS,Garden,25G,17.58
+Garden-25,FlowGS,Garden,25G,6.48
+Garden-40,RetinaGS,Garden,40G,19.36
+Garden-40,Grendel-GS,Garden,40G,15.14
+Garden-40,FlowGS,Garden,40G,6.25
+DrJohnson-5,RetinaGS,DrJohnson,5G,52.39
+DrJohnson-5,Grendel-GS,DrJohnson,5G,26.51
+DrJohnson-5,FlowGS,DrJohnson,5G,10.29
+DrJohnson-10,RetinaGS,DrJohnson,10G,35.73
+DrJohnson-10,Grendel-GS,DrJohnson,10G,19.20
+DrJohnson-10,FlowGS,DrJohnson,10G,7.17
+DrJohnson-25,RetinaGS,DrJohnson,25G,25.76
+DrJohnson-25,Grendel-GS,DrJohnson,25G,15.24
+DrJohnson-25,FlowGS,DrJohnson,25G,6.34
+DrJohnson-40,RetinaGS,DrJohnson,40G,23.25
+DrJohnson-40,Grendel-GS,DrJohnson,40G,14.00
+DrJohnson-40,FlowGS,DrJohnson,40G,6.27

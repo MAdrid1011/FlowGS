@@ -1,0 +1,13 @@
+group,label,Traffic (MB)
+Bicycle-1280,FlowGS Traffic,41.63
+Bicycle-1920,FlowGS Traffic,49.34
+Bicycle-2560,FlowGS Traffic,59.26
+Bicycle-3840,FlowGS Traffic,71.16
+Garden-1280,FlowGS Traffic,42.35
+Garden-1920,FlowGS Traffic,49.69
+Garden-2560,FlowGS Traffic,62.31
+Garden-3840,FlowGS Traffic,86.14
+DrJohnson-1280,FlowGS Traffic,25.77
+DrJohnson-1920,FlowGS Traffic,27.59
+DrJohnson-2560,FlowGS Traffic,28.89
+DrJohnson-3840,FlowGS Traffic,30.26

@@ -1,0 +1,25 @@
+group,label,P95 Speedup
+Bicycle,Base,1.000
+Bicycle,+Hybrid,2.481
+Bicycle,+Pipe,2.825
+Bicycle,FlowGS,3.128
+Garden,Base,1.000
+Garden,+Hybrid,2.104
+Garden,+Pipe,2.690
+Garden,FlowGS,3.135
+Stump,Base,1.000
+Stump,+Hybrid,2.351
+Stump,+Pipe,2.909
+Stump,FlowGS,3.198
+Treehill,Base,1.000
+Treehill,+Hybrid,2.265
+Treehill,+Pipe,2.678
+Treehill,FlowGS,3.067
+Flowers,Base,1.000
+Flowers,+Hybrid,2.402
+Flowers,+Pipe,2.912
+Flowers,FlowGS,3.296
+DrJohn.,Base,1.000
+DrJohn.,+Hybrid,1.824
+DrJohn.,+Pipe,2.214
+DrJohn.,FlowGS,2.464

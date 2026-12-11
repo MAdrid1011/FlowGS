@@ -1,0 +1,8 @@
+group,x,Med. Latency (ms),Norm. Traffic
+__xlabel__,Depth Stages (W),,
+__caption__,,(a) Bicycle,
+,1,13.41,1.000
+,2,9.84,1.069
+,3,9.47,1.058
+,4,9.73,1.052
+,6,10.16,1.056

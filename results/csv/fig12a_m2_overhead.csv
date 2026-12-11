@@ -1,0 +1,14 @@
+group,label,Extra Traffic (%)
+__caption__,,(a) Offload Traffic Overhead & Stage-0 Pred. R²
+Bicycle,Splat-Agnostic,6.17
+Bicycle,Patch-First,4.93
+Garden,Splat-Agnostic,9.93
+Garden,Patch-First,9.74
+Stump,Splat-Agnostic,8.17
+Stump,Patch-First,4.11
+Treehill,Splat-Agnostic,8.95
+Treehill,Patch-First,6.83
+Flowers,Splat-Agnostic,10.58
+Flowers,Patch-First,7.56
+DrJohn.,Splat-Agnostic,27.85
+DrJohn.,Patch-First,18.83

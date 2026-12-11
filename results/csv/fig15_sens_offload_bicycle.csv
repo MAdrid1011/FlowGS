@@ -1,0 +1,9 @@
+group,x,P95 Latency (ms),Extra Traffic (%)
+__xlabel__,Offload Budget (%),,
+__caption__,,(a) Bicycle,
+__interp__,,5,
+,0,20.40,0.00
+,2,19.74,2.23
+,5,19.39,4.49
+,10,19.16,6.93
+,20,19.14,8.73
