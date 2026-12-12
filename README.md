@@ -40,7 +40,8 @@ FlowGS/
 
 ## Hardware & Software Requirements
 
-- **Edge GPU Cluster**: Up to 16 homogeneous NVIDIA Jetson AGX Orin 64GB nodes (MAXN mode, locked 1.30 GHz GPU clock) interconnected over switched 10GbE Ethernet; single-node or 2-node functional reproduction is also supported on 1--2 Jetson AGX Orin devices.
+- **Primary Evaluation Cluster**: Homogeneous NVIDIA Jetson AGX Orin 64GB cluster (default 16 nodes, scaling up to 32 nodes, MAXN mode at 1.30 GHz) interconnected over switched 10GbE Ethernet.
+- **Arbitrary-Scale & Heterogeneous GPU Deployment**: FlowGS's JIT CUDA builder (`csrc/build_ext.py`), generalized arbitrary-$N$ KD-Tree/2D partitioners (`flowgs/kd_partition.py`, `flowgs/transmittance_sched.py`), `torchrun` runtime (`benchmarks/run_cluster_distributed.py`), and pure-stdlib TCP mesh harness (`benchmarks/validate_multinode_cluster.py` + `scripts/launch_hetero_cluster.sh`) support deployment across arbitrary node counts $N \ge 2$ and heterogeneous Linux/CUDA platforms (mixed ARM64/x86\_64 CPUs, mixed CUDA compute capabilities, and arbitrary Ethernet topologies).
 - **Software Stack**: CUDA 12/13, PyTorch >= 2.4 (`torch.distributed` / `torchrun`), `gsplat==1.5.3`, Python 3.10+.
 - **Datasets**: Standard 30k-iteration pretrained 3DGS checkpoints (`bicycle`, `garden`, `stump`, `treehill`, `flowers`, `drjohnson` from Mip-NeRF 360 and Deep Blending) placed under `$FLOWGS_DATA_ROOT/<scene>/` with `point_cloud.ply`, `cameras.json`, and `gt/`.
 
@@ -65,11 +66,15 @@ NNODES=16 NODE_RANK=<r> MASTER_ADDR=<RANK0_IP> make cluster-run DATA_ROOT=/path/
 make reproduce DATA_ROOT=/path/to/3dgs_scenes
 ```
 
-## Multi-Node Switched-Ethernet Verification
+## Multi-Node & Heterogeneous Switched-Ethernet Deployment
 
-For N-node all-to-all mesh protocol verification (`(N-1)`-to-1 incast, 4-stage async overlap, binomial-tree sync, and 1-hop 2 KB patch return):
+FlowGS supports arbitrary-$N$ multi-node deployment across homogeneous or heterogeneous Linux/CUDA hosts (mixed ARM64/x86\_64, mixed CUDA architectures) via `benchmarks/validate_multinode_cluster.py` (all-to-all TCP mesh with `(N-1)`-to-1 incast, 4-stage async overlap, binomial-tree sync, and 1-hop 2 KB patch return):
 ```bash
-# Run on each rank r in 0..N-1 with identical --peers list:
+# Option A: Automated SSH launcher across arbitrary N heterogeneous hosts:
+PEERS="<IP0>:29600,<IP1>:29600,..." SSH_HOSTS="<HOST0>,<HOST1>,..." \
+  FLOWGS_DATA_ROOT=$FLOWGS_DATA_ROOT bash scripts/launch_hetero_cluster.sh
+
+# Option B: Manual launch on each rank r in 0..N-1 with identical --peers list:
 python3 benchmarks/validate_multinode_cluster.py \
   --rank <r> --peers <IP0>:29600,<IP1>:29600,... \
   --data_root $FLOWGS_DATA_ROOT \

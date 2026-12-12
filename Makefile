@@ -5,7 +5,7 @@ NODE_RANK ?= 0
 MASTER_ADDR ?= 127.0.0.1
 MASTER_PORT ?= 29500
 
-.PHONY: build kick-the-tires reproduce cluster-run cluster-smoke scale-gauss overhead export-csv clean
+.PHONY: build kick-the-tires reproduce cluster-run cluster-smoke hetero-deploy scale-gauss overhead export-csv clean
 
 build:
 	$(PYTHON) -c "from csrc.build_ext import load_flowgs_ext; load_flowgs_ext(); print('FlowGS CUDA extension ready')"
@@ -27,6 +27,9 @@ cluster-smoke:
 		benchmarks/run_cluster_distributed.py --data_root $(DATA_ROOT) \
 		--scenes bicycle --max_views 2 --trials 3 \
 		--out results/cluster_smoke.json
+
+hetero-deploy:
+	FLOWGS_DATA_ROOT=$(DATA_ROOT) bash scripts/launch_hetero_cluster.sh
 
 scale-gauss:
 	$(PYTHON) benchmarks/run_scale_gauss.py --data_root $(DATA_ROOT) --out results/scale_gauss.json

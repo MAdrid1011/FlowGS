@@ -45,9 +45,15 @@ def init_distributed():
         dist.init_process_group(backend=backend)
     rank = dist.get_rank()
     world_size = dist.get_world_size()
+    dev_name = "cpu"
     if torch.cuda.is_available():
         local_rank = int(os.environ.get("LOCAL_RANK", 0))
-        torch.cuda.set_device(local_rank % torch.cuda.device_count())
+        dev_idx = local_rank % torch.cuda.device_count()
+        torch.cuda.set_device(dev_idx)
+        cap = torch.cuda.get_device_capability(dev_idx)
+        dev_name = f"{torch.cuda.get_device_name(dev_idx)} (sm_{cap[0]}{cap[1]})"
+    if rank == 0:
+        print(f"[FlowGS Distributed] world_size={world_size} | backend={dist.get_backend()} | rank0_device={dev_name}", flush=True)
     return rank, world_size
 
 
