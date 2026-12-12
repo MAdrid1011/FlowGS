@@ -13,25 +13,26 @@ FlowGS/
 │   └── build_ext.py               # JIT CUDA C++ extension builder
 ├── flowgs/
 │   ├── io_utils.py                # PLY & test-view loaders, PSNR / SSIM / VGG-LPIPS metrics
-│   ├── kd_partition.py            # Offline balanced 3D KD-Tree, subtree interleaving, O(M) visibility order
+│   ├── kd_partition.py            # Offline balanced 3D KD-Tree, subtree interleaving, O(M) visibility order & RetinaGS AABBs
 │   ├── amortized_selector.py      # Cross-tile amortized byte-cost heuristic & narrow-interval exact fallback
 │   ├── stage_pipeline.py          # View-depth quantile stage runner, unified hybrid rasterizer & wire over-selection audit
 │   ├── transmittance_sched.py     # Hybrid 2D base partition, Stage-0 hardware T_max model, Patch-First offload
-│   └── cluster_model.py           # Calibrated multi-node 3-stage asynchronous pipeline timing model
+│   └── cluster_model.py           # Critical-path breakdown accounting & single-board AE replay helper
 ├── benchmarks/
-│   ├── run_cluster_distributed.py # Multi-node (e.g., 16-node AGX Orin) torchrun distributed rendering & evaluation driver
-│   ├── validate_multinode_cluster.py # N-node switched-Ethernet all-to-all mesh protocol & model validation harness
+│   ├── run_cluster_distributed.py # Primary 16-node (4-32 node) AGX Orin torchrun distributed rendering & evaluation driver
+│   ├── validate_multinode_cluster.py # N-node switched-Ethernet all-to-all mesh protocol & contention verification harness
 │   ├── calib_multinode_net.py     # Live LAN Jetson multi-board 2 KB patch transfer & associative merge verification
-│   ├── run_e2e_and_ablation.py    # 6-scene 138-view E2E performance, quality (FP16/FP32), breakdown, ablation & audits
-│   ├── run_sens_and_scale.py      # Strong scaling (4-32 nodes), bandwidth (5-40 GbE), resolution (HD-4K) & sensitivity
+│   ├── run_e2e_and_ablation.py    # Single-board AE deterministic E2E quality (FP16/FP32), traffic, ablation & audit driver
+│   ├── run_sens_and_scale.py      # Single-board AE sensitivity (M, W, offload, beta) & scaling replay driver
 │   ├── run_scale_gauss.py         # 1x-8x Gaussian-count scaling (up to 49.1M Gaussians / 11.58 GB FP32)
 │   ├── run_overhead_scaling.py    # Memory, runtime sync+merge, and offline KD-Tree asymptotic overhead benchmarks
 │   ├── export_golden_csvs.py      # Export paper E2E, quality, breakdown, ablation & mechanism CSV datasets
 │   └── export_sens_scale_csvs.py  # Export paper scalability & sensitivity CSV datasets
 ├── scripts/
 │   ├── kick_the_tires.sh          # Fast (~3 min) single-Orin smoke test (Bicycle, 4 views)
-│   ├── run_cluster_16node.sh      # 16-node Jetson AGX Orin 64GB torchrun launcher
-│   └── reproduce_all.sh           # Full 6-scene 138-view reproduction suite
+│   ├── run_cluster_16node.sh      # Primary 16-node Jetson AGX Orin 64GB torchrun cluster launcher
+│   ├── launch_hetero_cluster.sh   # Arbitrary-N heterogeneous Linux/CUDA SSH launcher
+│   └── reproduce_all.sh           # Full cluster reproduction (NNODES>=2 via torchrun) & 1-board AE verification suite
 ├── results/                       # Recorded Jetson AGX Orin 64GB JSON & CSV evaluation artifacts
 ├── Makefile
 ├── requirements.txt
@@ -59,11 +60,13 @@ make kick-the-tires DATA_ROOT=/path/to/3dgs_scenes
 # 3. Local multi-rank distributed smoke test (verifies torchrun distributed execution on 1 Orin)
 make cluster-smoke DATA_ROOT=/path/to/3dgs_scenes
 
-# 4. Full 16-node Jetson AGX Orin 10GbE cluster execution (run on each node rank 0..15)
+# 4. Primary 16-node (or 4-32 node) Jetson AGX Orin 10GbE cluster execution (run on each node rank 0..N-1)
 NNODES=16 NODE_RANK=<r> MASTER_ADDR=<RANK0_IP> make cluster-run DATA_ROOT=/path/to/3dgs_scenes
 
-# 5. Full 6-scene (138 views) single-node / calibrated reproduction & CSV export
-make reproduce DATA_ROOT=/path/to/3dgs_scenes
+# 5. Full reproduction (runs distributed torchrun when NNODES>=2; or single-board AE deterministic audit when NNODES=1)
+NNODES=16 NODE_RANK=<r> MASTER_ADDR=<RANK0_IP> make reproduce DATA_ROOT=/path/to/3dgs_scenes
+# Single-board AE evaluator fallback (for evaluators with 1 Jetson AGX Orin node):
+make reproduce-single-node DATA_ROOT=/path/to/3dgs_scenes
 ```
 
 ## Multi-Node & Heterogeneous Switched-Ethernet Deployment

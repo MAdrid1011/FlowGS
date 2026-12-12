@@ -1,4 +1,4 @@
-"""Calibrated LogP/Hockney N-Node Cluster Network & 3-Stage Async Pipeline Timing Model."""
+"""Critical-Path Breakdown Accounting & Single-Board AE Replay Helper for FlowGS."""
 from __future__ import annotations
 
 from dataclasses import dataclass

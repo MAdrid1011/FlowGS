@@ -5,7 +5,7 @@ NODE_RANK ?= 0
 MASTER_ADDR ?= 127.0.0.1
 MASTER_PORT ?= 29500
 
-.PHONY: build kick-the-tires reproduce cluster-run cluster-smoke hetero-deploy scale-gauss overhead export-csv clean
+.PHONY: build kick-the-tires reproduce reproduce-single-node cluster-run cluster-smoke hetero-deploy scale-gauss overhead export-csv clean
 
 build:
 	$(PYTHON) -c "from csrc.build_ext import load_flowgs_ext; load_flowgs_ext(); print('FlowGS CUDA extension ready')"
@@ -14,7 +14,11 @@ kick-the-tires:
 	FLOWGS_PYTHON=$(PYTHON) FLOWGS_DATA_ROOT=$(DATA_ROOT) bash scripts/kick_the_tires.sh
 
 reproduce:
-	FLOWGS_PYTHON=$(PYTHON) FLOWGS_DATA_ROOT=$(DATA_ROOT) bash scripts/reproduce_all.sh
+	NNODES=$(NNODES) NODE_RANK=$(NODE_RANK) MASTER_ADDR=$(MASTER_ADDR) MASTER_PORT=$(MASTER_PORT) \
+		FLOWGS_PYTHON=$(PYTHON) FLOWGS_DATA_ROOT=$(DATA_ROOT) bash scripts/reproduce_all.sh
+
+reproduce-single-node:
+	NNODES=1 FLOWGS_PYTHON=$(PYTHON) FLOWGS_DATA_ROOT=$(DATA_ROOT) bash scripts/reproduce_all.sh
 
 cluster-run:
 	torchrun --nnodes=$(NNODES) --nproc_per_node=1 --node_rank=$(NODE_RANK) \
