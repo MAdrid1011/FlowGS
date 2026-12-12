@@ -30,9 +30,14 @@ sys.path.insert(0, str(REPO))
 
 from csrc.build_ext import load_flowgs_ext
 from flowgs.io_utils import load_ply, load_test_views, load_gt_tensor, cam_to_viewmat_K, compute_psnr, compute_ssim, LPIPSEvaluator
-from flowgs.kd_partition import build_kdtree_microshards, bsp_front_to_back_order
+from flowgs.kd_partition import build_kdtree_microshards, bsp_front_to_back_order, build_retinags_boundary_membership
 from flowgs.amortized_selector import select_hybrid_representation
-from flowgs.stage_pipeline import partition_depth_stages, run_depth_stage
+from flowgs.stage_pipeline import (
+    partition_depth_stages,
+    run_depth_stage,
+    make_cam_params_tensor,
+    expand_retinags_intersections,
+)
 from flowgs.transmittance_sched import (
     hybrid_2d_base_partition,
     static_grid_owners,
@@ -81,6 +86,7 @@ def run_multistage_config(
     b_patch: float = 2048.0,
     patch_dtype: torch.dtype = torch.float16,
     audit_overselection: bool = False,
+    retinags_ray_clip: dict | None = None,
 ):
     N = cfg_single.num_nodes
     dev = fid.device
@@ -119,6 +125,7 @@ def run_multistage_config(
         selection_mode=selection_mode, use_interval_split=use_interval_split,
         is_first_stage=1, state_rgba=state_rgba, out_rgb=out_rgb,
         patch_dtype=patch_dtype, audit_overselection=audit_overselection,
+        retinags_ray_clip=retinags_ray_clip,
     )
 
     t_w0_np = st0["tile_Tmax"].cpu().numpy().astype(np.float64)
@@ -413,10 +420,17 @@ def main():
         shard_ids = torch.from_numpy(s_ids_np).cuda()
         shard_to_node = torch.from_numpy(s2n_np).cuda()
 
-        # Also build N-shard KD-Tree for Sort-Last (RetinaGS) baseline
+        # Also build N-shard KD-Tree with faithful boundary primitive ownership for RetinaGS (Sort-Last)
         s_ids_sl_np, tree_sl, s2n_sl_np, _ = build_kdtree_microshards(means_np, M=args.N, N=args.N)
         shard_ids_sl = torch.from_numpy(s_ids_sl_np).cuda()
         shard_to_node_sl = torch.from_numpy(s2n_sl_np).cuda()
+        scales_np = scales.cpu().numpy()
+        aabbs_sl_np, g_off_sl_np, g_sh_sl_np, retina_dup_fac = build_retinags_boundary_membership(
+            means_np, scales_np, tree_sl, M=args.N, sigma_mult=3.33,
+        )
+        aabbs_sl = torch.from_numpy(aabbs_sl_np).cuda()
+        g_off_sl = torch.from_numpy(g_off_sl_np).cuda()
+        g_sh_sl = torch.from_numpy(g_sh_sl_np).cuda()
 
         # Uniform 3D Gaussian placement across N GPUs for Grendel-GS (ICLR '25) and Fine-Grained LPT
         rng_unif = np.random.default_rng(42)
@@ -487,16 +501,20 @@ def main():
             tcounts = (ends - offs_flat).long()
             itiles = torch.repeat_interleave(torch.arange(ntiles, device="cuda"), tcounts)
             g_shard = shard_ids[fid.long()].long()
-            g_shard_sl = shard_ids_sl[fid.long()].long()
+            fid_sl, itiles_sl, g_shard_sl = expand_retinags_intersections(fid, itiles, g_off_sl, g_sh_sl)
             g_shard_unif = shard_ids_unif[fid.long()].long()
 
-            # Frontend balance under interleaved micro-shards vs N-shards vs Grendel uniform placement
+            # Frontend balance under interleaved micro-shards vs faithful RetinaGS (with boundary dup) vs Grendel uniform
             fe_cnt_m = torch.bincount(shard_to_node[shard_ids[vmask].long()], minlength=args.N).cpu().numpy().astype(np.float64)
             _, fe_ratio_m = stall_and_ratio(fe_cnt_m)
-            fe_cnt_sl = torch.bincount(shard_to_node_sl[shard_ids_sl[vmask].long()], minlength=args.N).cpu().numpy().astype(np.float64)
-            _, fe_ratio_sl = stall_and_ratio(fe_cnt_sl)
+            vis_ids = torch.where(vmask)[0]
+            _, _, vis_sh_sl = expand_retinags_intersections(vis_ids, torch.zeros_like(vis_ids), g_off_sl, g_sh_sl)
+            fe_cnt_sl = torch.bincount(shard_to_node_sl[vis_sh_sl], minlength=args.N).cpu().numpy().astype(np.float64)
+            fe_ratio_sl = float(np.max(fe_cnt_sl) / max(1.0, float(vis_ids.numel()) / args.N))
             fe_cnt_unif = torch.bincount(shard_to_node_unif[shard_ids_unif[vmask].long()], minlength=args.N).cpu().numpy().astype(np.float64)
             _, fe_ratio_unif = stall_and_ratio(fe_cnt_unif)
+            cam_params_sl = make_cam_params_tensor(vm, Kmat)
+            retinags_clip = {"shard_aabbs": aabbs_sl, "cam_params": cam_params_sl}
 
             # BSP front-to-back order pi(o)
             bsp_order = bsp_front_to_back_order(tree, cam_pos_np)
@@ -548,20 +566,24 @@ def main():
                 beta=args.beta, gamma=args.gamma,
             )
 
-            # 1) RetinaGS (Sort-Last: N spatial shards, FP16 patch-only, 1 stage serialized)
+            # 1) Faithful RetinaGS (Sort-Last: N spatial sub-models, boundary primitive ownership + per-ray spatial indicator)
+            retina_kw = dict(common_kw)
+            retina_kw["fid"] = fid_sl
+            retina_kw["itiles"] = itiles_sl
             res_retinags = run_multistage_config(
-                **common_kw, g_shard=g_shard_sl, shard_to_node=shard_to_node_sl, bsp_rank=bsp_rank_sl,
+                **retina_kw, g_shard=g_shard_sl, shard_to_node=shard_to_node_sl, bsp_rank=bsp_rank_sl,
                 own_base_np=own_static, fe_ratio=fe_ratio_sl, M=args.N,
                 num_stages=1, selection_mode="patch_only", use_interval_split=False,
                 async_pipeline=False, enable_skip=False, enable_offload=False,
+                retinags_ray_clip=retinags_clip,
             )
-            # 1b) RetinaGS FP32-patch audit (isolates coarse-shard interleaving vs FP16 quantization)
+            # 1b) RetinaGS FP32-patch audit (isolates FP16 quantization under faithful boundary + indicator compositing)
             res_retinags_fp32 = run_multistage_config(
-                **common_kw, g_shard=g_shard_sl, shard_to_node=shard_to_node_sl, bsp_rank=bsp_rank_sl,
+                **retina_kw, g_shard=g_shard_sl, shard_to_node=shard_to_node_sl, bsp_rank=bsp_rank_sl,
                 own_base_np=own_static, fe_ratio=fe_ratio_sl, M=args.N,
                 num_stages=1, selection_mode="patch_only", use_interval_split=False,
                 async_pipeline=False, enable_skip=False, enable_offload=False,
-                patch_dtype=torch.float32,
+                patch_dtype=torch.float32, retinags_ray_clip=retinags_clip,
             )
             # 2) Grendel-GS Static 4x4 (Sort-Middle uniform 3D placement + static 4x4 2D pure splat)
             res_grendel_static = run_multistage_config(

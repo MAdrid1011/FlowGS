@@ -16,6 +16,7 @@ def select_hybrid_representation(
     b_patch: float = 2048.0,
     mode: str = "amortized",
     use_interval_split: bool = True,
+    patch_include_local: bool = False,
 ):
     """
     Classify each active intersection into:
@@ -80,7 +81,7 @@ def select_hybrid_representation(
         }
 
     if mode == "patch_only":
-        pt_is_patch = pt_is_remote
+        pt_is_patch = torch.ones_like(pt_is_remote) if patch_include_local else pt_is_remote
     elif mode == "raw_count":
         pt_is_patch = pt_is_remote & (raw_per_pt > n_star)
     elif mode == "amortized":

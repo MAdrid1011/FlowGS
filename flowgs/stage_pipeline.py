@@ -69,6 +69,7 @@ def run_depth_stage(
     out_rgb: torch.Tensor | None = None,
     patch_dtype: torch.dtype = torch.float16,
     audit_overselection: bool = False,
+    retinags_ray_clip: dict | None = None,
 ):
     """Execute one depth stage on real CUDA silicon (Selection -> Pre-blend -> Unified Hybrid Rasterizer)."""
     dev = fid_w.device
@@ -99,6 +100,7 @@ def run_depth_stage(
         fid_w, itiles_w, g_shard_w, shard_to_node, tile_owner,
         ntiles=ntiles, num_nodes=num_nodes, b_splat=b_splat, b_patch=b_patch,
         mode=selection_mode, use_interval_split=use_interval_split,
+        patch_include_local=(retinags_ray_clip is not None),
     )
     isect_in_core_patch = sel["isect_in_core_patch"]
     patch_group_ids = sel["patch_group_ids"]
@@ -134,12 +136,22 @@ def run_depth_stage(
         patch_cycles = torch.empty(num_patches, dtype=torch.int64, device=dev)
         torch.cuda.synchronize()
         ev[0].record()
-        ext.launch_preblend_patches(
-            H, W, tw,
-            patch_tile_ids, patch_offsets, patch_splat_ids,
-            means2d, conics, colors, opacities,
-            patch_rgba_fp16, patch_Tmax, patch_Tmean, patch_cycles,
-        )
+        if retinags_ray_clip is not None:
+            ext.launch_preblend_patches_retinags(
+                H, W, tw,
+                patch_tile_ids, patch_shard_ids.to(torch.int32).contiguous(),
+                patch_offsets, patch_splat_ids,
+                means2d, conics, colors, opacities, depths,
+                retinags_ray_clip["shard_aabbs"], retinags_ray_clip["cam_params"],
+                patch_rgba_fp16, patch_Tmax, patch_Tmean, patch_cycles,
+            )
+        else:
+            ext.launch_preblend_patches(
+                H, W, tw,
+                patch_tile_ids, patch_offsets, patch_splat_ids,
+                means2d, conics, colors, opacities,
+                patch_rgba_fp16, patch_Tmax, patch_Tmean, patch_cycles,
+            )
         ev[1].record()
         torch.cuda.synchronize()
         t_preblend_ms = float(ev[0].elapsed_time(ev[1]))
@@ -149,13 +161,28 @@ def run_depth_stage(
         node_pb_cyc_t.scatter_add_(0, p_src_nodes, patch_cycles.to(torch.float64))
         node_pb_cyc = node_pb_cyc_t.cpu().numpy()
 
-        tx_bytes += torch.bincount(p_src_nodes, minlength=num_nodes).cpu().numpy().astype(np.float64) * b_patch
-        rx_bytes += torch.bincount(p_dst_nodes, minlength=num_nodes).cpu().numpy().astype(np.float64) * b_patch
-        p_pair_cnt = torch.bincount(p_src_nodes * num_nodes + p_dst_nodes, minlength=num_nodes * num_nodes)
+        # In faithful RetinaGS, local sub-model patches stay on-GPU (zero wire traffic),
+        # and remote sub-models only transmit patches that contribute inside B_m (T_mean < 1).
+        if retinags_ray_clip is not None:
+            tx_mask = (p_src_nodes != p_dst_nodes) & (patch_Tmean < 0.99999)
+            tx_src = p_src_nodes[tx_mask]
+            tx_dst = p_dst_nodes[tx_mask]
+            tx_tiles = patch_tile_ids[tx_mask].long()
+            num_sent_patches = int(tx_mask.sum().item())
+        else:
+            tx_src = p_src_nodes
+            tx_dst = p_dst_nodes
+            tx_tiles = patch_tile_ids.long()
+            num_sent_patches = num_patches
+
+        tx_bytes += torch.bincount(tx_src, minlength=num_nodes).cpu().numpy().astype(np.float64) * b_patch
+        rx_bytes += torch.bincount(tx_dst, minlength=num_nodes).cpu().numpy().astype(np.float64) * b_patch
+        p_pair_cnt = torch.bincount(tx_src * num_nodes + tx_dst, minlength=num_nodes * num_nodes)
         pair_bytes_matrix += p_pair_cnt.cpu().numpy().astype(np.float64).reshape(num_nodes, num_nodes) * b_patch
-        rem_patch_per_tile = torch.bincount(patch_tile_ids.long(), minlength=ntiles).cpu().numpy().astype(np.float64)
+        rem_patch_per_tile = torch.bincount(tx_tiles, minlength=ntiles).cpu().numpy().astype(np.float64)
     else:
         num_patches = 0
+        num_sent_patches = 0
         t_preblend_ms = 0.0
         patch_tile_ids = torch.empty(0, dtype=torch.int32, device=dev)
         patch_shard_ids = torch.empty(0, dtype=torch.long, device=dev)
@@ -285,7 +312,7 @@ def run_depth_stage(
         overselect_groups = int(over_mask.sum().item())
         overselect_excess_bytes = float(excess.sum().item())
 
-    bytes_mb = (n_rem_splats * b_splat + num_patches * b_patch) / 1e6
+    bytes_mb = (n_rem_splats * b_splat + num_sent_patches * b_patch) / 1e6
     rem_splat_per_tile = torch.bincount(s_tiles, minlength=ntiles).cpu().numpy().astype(np.float64)
 
     return {
@@ -293,7 +320,7 @@ def run_depth_stage(
         "tx_bytes_per_node": tx_bytes,
         "rx_bytes_per_node": rx_bytes,
         "pair_bytes_matrix": pair_bytes_matrix,
-        "num_patches": num_patches,
+        "num_patches": num_sent_patches,
         "n_rem_splats": n_rem_splats,
         "fallback_isect_count": sel["fallback_isect_count"],
         "patch_cand_isect_count": sel["patch_cand_isect_count"],
@@ -309,3 +336,31 @@ def run_depth_stage(
         "rem_splat_per_tile": rem_splat_per_tile,
         "rem_patch_per_tile": rem_patch_per_tile,
     }
+
+
+def make_cam_params_tensor(viewmat: torch.Tensor, Kmat: torch.Tensor) -> torch.Tensor:
+    """Pack [cam_origin(3), R_c2w(9 row-major), fx, fy, cx, cy] into float32 [16] on CUDA."""
+    R_w2c = viewmat[:3, :3].float()
+    t_w2c = viewmat[:3, 3].float()
+    R_c2w = R_w2c.transpose(0, 1).contiguous()
+    origin = -(R_c2w @ t_w2c)
+    intr = torch.stack([Kmat[0, 0], Kmat[1, 1], Kmat[0, 2], Kmat[1, 2]]).float()
+    return torch.cat([origin, R_c2w.reshape(9), intr], dim=0).contiguous()
+
+
+def expand_retinags_intersections(
+    fid: torch.Tensor,
+    itiles: torch.Tensor,
+    g_offsets: torch.Tensor,
+    g_shards: torch.Tensor,
+):
+    """Expand tile-Gaussian intersections (fid, itiles) across all overlapped RetinaGS boundary shards."""
+    fid_l = fid.long()
+    starts = g_offsets[fid_l]
+    counts = g_offsets[fid_l + 1] - starts
+    rep_idx = torch.repeat_interleave(torch.arange(fid.numel(), device=fid.device), counts)
+    cum = torch.cumsum(counts, dim=0)
+    grp_start = cum - counts
+    within = torch.arange(rep_idx.numel(), device=fid.device) - torch.repeat_interleave(grp_start, counts)
+    sh_pos = starts[rep_idx] + within
+    return fid[rep_idx], itiles[rep_idx], g_shards[sh_pos].long()

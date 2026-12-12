@@ -27,7 +27,8 @@ sys.path.insert(0, str(REPO))
 
 from csrc.build_ext import load_flowgs_ext
 from flowgs.io_utils import load_ply, load_test_views
-from flowgs.kd_partition import build_kdtree_microshards, bsp_front_to_back_order
+from flowgs.kd_partition import build_kdtree_microshards, bsp_front_to_back_order, build_retinags_boundary_membership
+from flowgs.stage_pipeline import expand_retinags_intersections
 from flowgs.transmittance_sched import hybrid_2d_base_partition, static_grid_owners
 from flowgs.cluster_model import ClusterLinkConfig, stall_and_ratio
 from benchmarks.run_e2e_and_ablation import run_multistage_config
@@ -103,6 +104,11 @@ def main():
 
                 s128_np, tree128, s2n128_np, _ = build_kdtree_microshards(means_np, M=128, N=N)
                 s16_np, tree16, s2n16_np, _ = build_kdtree_microshards(means_np, M=16, N=N)
+                scales_np = s.cpu().numpy()
+                aabbs16_np, g_off16_np, g_sh16_np, _ = build_retinags_boundary_membership(
+                    means_np, scales_np, tree16, M=16, sigma_mult=3.33,
+                )
+                del scales_np
                 rng_u = np.random.default_rng(42)
                 s_unif_np = (rng_u.permutation(n_gauss) % N).astype(np.int32)
                 del means_np
@@ -110,6 +116,9 @@ def main():
                 s2n128_g = torch.from_numpy(s2n128_np).cuda()
                 s16_g = torch.from_numpy(s16_np).cuda()
                 s2n16_g = torch.from_numpy(s2n16_np).cuda()
+                aabbs16_g = torch.from_numpy(aabbs16_np).cuda()
+                g_off16_g = torch.from_numpy(g_off16_np).cuda()
+                g_sh16_g = torch.from_numpy(g_sh16_np).cuda()
                 s_unif_g = torch.from_numpy(s_unif_np).cuda()
                 s2n_unif_g = torch.arange(N, dtype=torch.long, device="cuda")
 
@@ -130,9 +139,19 @@ def main():
                         ("grendel",   16, s_unif_g, s2n_unif_g, None,    own_2d, "splat_only", 1, False, False, False),
                         ("retinags",  16, s16_g,    s2n16_g,    tree16,  own_st, "patch_only", 1, False, False, False),
                     ]:
-                        g_sh = s_ids_g[pv["fid"].long()].long()
-                        fe_cnt = torch.bincount(s2n_g[s_ids_g[pv["vmask"]].long()], minlength=N).cpu().numpy().astype(np.float64)
-                        _, fe_r = stall_and_ratio(fe_cnt)
+                        if m_name == "retinags":
+                            fid_use, itiles_use, g_sh = expand_retinags_intersections(pv["fid"], pv["itiles"], g_off16_g, g_sh16_g)
+                            vis_ids = torch.where(pv["vmask"])[0]
+                            _, _, vis_sh = expand_retinags_intersections(vis_ids, torch.zeros_like(vis_ids), g_off16_g, g_sh16_g)
+                            fe_cnt = torch.bincount(s2n_g[vis_sh], minlength=N).cpu().numpy().astype(np.float64)
+                            fe_r = float(np.max(fe_cnt) / max(1.0, float(vis_ids.numel()) / N))
+                            rc_dict = {"shard_aabbs": aabbs16_g, "cam_params": pv["cam_params"]}
+                        else:
+                            fid_use, itiles_use = pv["fid"], pv["itiles"]
+                            g_sh = s_ids_g[pv["fid"].long()].long()
+                            fe_cnt = torch.bincount(s2n_g[s_ids_g[pv["vmask"]].long()], minlength=N).cpu().numpy().astype(np.float64)
+                            _, fe_r = stall_and_ratio(fe_cnt)
+                            rc_dict = None
                         if tree is None:
                             bsp_rk = torch.arange(M_val, dtype=torch.int32, device="cuda")
                         else:
@@ -146,11 +165,12 @@ def main():
                             H=pv["H"], W=pv["W"], tw=pv["tw"], th_n=pv["th_n"], ntiles=pv["ntiles"],
                             means2d=pv["m2d"], conics=pv["con"], colors=pv["col"],
                             opacities=o.contiguous(), depths=pv["dep"],
-                            fid=pv["fid"], itiles=pv["itiles"], g_shard=g_sh, shard_to_node=s2n_g, bsp_rank=bsp_rk,
+                            fid=fid_use, itiles=itiles_use, g_shard=g_sh, shard_to_node=s2n_g, bsp_rank=bsp_rk,
                             own_base_np=own_np, t_fe_1gpu=pv["t_fe"], fe_ratio=fe_r,
                             M=M_val, num_stages=W_val, selection_mode=mode, use_interval_split=(mode == "amortized"),
                             async_pipeline=ap, enable_skip=sk, enable_offload=of,
                             patch_first=True, offload_frac=0.05, beta=0.25, gamma=20.0,
+                            retinags_ray_clip=rc_dict,
                         )
                         res_by_m[m_name].append({
                             "k1_ms": r["k1"]["total_ms"],

@@ -145,6 +145,177 @@ __global__ void preblend_patches_kernel(
 }
 
 // ============================================================================
+// Kernel 1b: Faithful RetinaGS Per-Ray Spatial Indicator Pre-Blend Kernel
+// Clips each pixel ray against its spatial sub-volume's disjoint 3D AABB
+// [z_in, z_out) and gates Gaussian accumulation by I_m(z_i in [z_in, z_out)).
+// ============================================================================
+template <typename PatchT>
+__global__ void preblend_patches_retinags_kernel(
+    int H, int W, int tile_w, int num_patches,
+    const int32_t* __restrict__ patch_tile_ids,
+    const int32_t* __restrict__ patch_shard_ids,
+    const int32_t* __restrict__ patch_offsets,
+    const int32_t* __restrict__ patch_splat_ids,
+    const float* __restrict__ means2d,
+    const float* __restrict__ conics,
+    const float* __restrict__ colors,
+    const float* __restrict__ opacities,
+    const float* __restrict__ depths,
+    const float* __restrict__ shard_aabbs,     // [M, 6] (lo_x, lo_y, lo_z, hi_x, hi_y, hi_z)
+    const float* __restrict__ cam_params,      // [16]: o(3), R_c2w(9 row-major), fx, fy, cx, cy
+    PatchT* __restrict__ patch_rgba,           // [num_patches, 256, 4]
+    float* __restrict__ patch_Tmax,            // [num_patches]
+    float* __restrict__ patch_Tmean,           // [num_patches]
+    int64_t* __restrict__ patch_cycles         // [num_patches]
+) {
+    int p = blockIdx.x;
+    if (p >= num_patches) return;
+
+    int tile_id = patch_tile_ids[p];
+    int sid = patch_shard_ids[p];
+    int ty = tile_id / tile_w;
+    int tx = tile_id % tile_w;
+    int lx = threadIdx.x;
+    int ly = threadIdx.y;
+    int tid = ly * 16 + lx;
+    int px = tx * 16 + lx;
+    int py = ty * 16 + ly;
+    bool inside = (px < W && py < H);
+
+    // Exact per-ray AABB slab intersection [z_in, z_out) in view-space depth units
+    float z_in = 0.0f;
+    float z_out = 1e30f;
+    if (inside) {
+        float ox = cam_params[0], oy = cam_params[1], oz = cam_params[2];
+        float fx = cam_params[12], fy = cam_params[13], cx = cam_params[14], cy = cam_params[15];
+        float dcx = ((float)px + 0.5f - cx) / fx;
+        float dcy = ((float)py + 0.5f - cy) / fy;
+        float dcz = 1.0f;
+        float dwx = cam_params[3] * dcx + cam_params[4]  * dcy + cam_params[5]  * dcz;
+        float dwy = cam_params[6] * dcx + cam_params[7]  * dcy + cam_params[8]  * dcz;
+        float dwz = cam_params[9] * dcx + cam_params[10] * dcy + cam_params[11] * dcz;
+
+        const float* box = shard_aabbs + sid * 6;
+        float oa[3] = {ox, oy, oz};
+        float da[3] = {dwx, dwy, dwz};
+        for (int a = 0; a < 3; ++a) {
+            float lo = box[a];
+            float hi = box[a + 3];
+            if (fabsf(da[a]) < 1e-12f) {
+                if (oa[a] < lo || oa[a] >= hi) {
+                    z_in = 1.0f;
+                    z_out = 0.0f;
+                    break;
+                }
+            } else {
+                float inv_d = 1.0f / da[a];
+                float t0 = (lo - oa[a]) * inv_d;
+                float t1 = (hi - oa[a]) * inv_d;
+                if (t0 > t1) { float tmp = t0; t0 = t1; t1 = tmp; }
+                z_in = fmaxf(z_in, t0);
+                z_out = fminf(z_out, t1);
+            }
+        }
+    }
+
+    int range_start = patch_offsets[p];
+    int range_end = patch_offsets[p + 1];
+    int n_total = range_end - range_start;
+
+    __shared__ float s_mx[256], s_my[256], s_c0[256], s_c1[256], s_c2[256];
+    __shared__ float s_op[256], s_r[256], s_g[256], s_b[256], s_dep[256];
+    __shared__ float s_tmax[256], s_tsum[256];
+
+    float T = 1.0f;
+    float acc_r = 0.0f, acc_g = 0.0f, acc_b = 0.0f;
+    bool done = (!inside) || (z_in >= z_out);
+
+    __syncthreads();
+    long long t_start = 0;
+    if (tid == 0) t_start = clock64();
+
+    if (__syncthreads_count(done) < 256) {
+        int num_batches = (n_total + 255) / 256;
+        for (int b = 0; b < num_batches; ++b) {
+            int batch_start = range_start + b * 256;
+            int batch_size = min(256, range_end - batch_start);
+            if (tid < batch_size) {
+                int g = patch_splat_ids[batch_start + tid];
+                s_mx[tid] = means2d[g * 2 + 0];
+                s_my[tid] = means2d[g * 2 + 1];
+                s_c0[tid] = conics[g * 3 + 0];
+                s_c1[tid] = conics[g * 3 + 1];
+                s_c2[tid] = conics[g * 3 + 2];
+                s_op[tid] = opacities[g];
+                s_r[tid]  = colors[g * 3 + 0];
+                s_g[tid]  = colors[g * 3 + 1];
+                s_b[tid]  = colors[g * 3 + 2];
+                s_dep[tid] = depths[g];
+            }
+            __syncthreads();
+
+            for (int i = 0; i < batch_size; ++i) {
+                if (!done) {
+                    float zi = s_dep[i];
+                    if (zi >= z_in && zi < z_out) {
+                        float dx = s_mx[i] - ((float)px + 0.5f);
+                        float dy = s_my[i] - ((float)py + 0.5f);
+                        float sigma = 0.5f * (s_c0[i] * dx * dx + s_c2[i] * dy * dy) + s_c1[i] * dx * dy;
+                        if (sigma >= 0.0f) {
+                            float alpha = fminf(0.999f, s_op[i] * __expf(-sigma));
+                            if (alpha >= (1.0f / 255.0f)) {
+                                float next_T = T * (1.0f - alpha);
+                                if (next_T <= 1e-4f) {
+                                    T = next_T;
+                                    done = true;
+                                } else {
+                                    float w = alpha * T;
+                                    acc_r += w * s_r[i];
+                                    acc_g += w * s_g[i];
+                                    acc_b += w * s_b[i];
+                                    T = next_T;
+                                }
+                            }
+                        }
+                    }
+                }
+                if ((i & 31) == 31 && __all_sync(0xFFFFFFFFu, done)) {
+                    break;
+                }
+            }
+            if (__syncthreads_count(done) == 256) break;
+        }
+    }
+
+    int base_out = (p * 256 + tid) * 4;
+    patch_rgba[base_out + 0] = float_to_patch<PatchT>(acc_r);
+    patch_rgba[base_out + 1] = float_to_patch<PatchT>(acc_g);
+    patch_rgba[base_out + 2] = float_to_patch<PatchT>(acc_b);
+    patch_rgba[base_out + 3] = float_to_patch<PatchT>(inside ? T : 0.0f);
+
+    float t_val = inside ? T : 0.0f;
+    s_tmax[tid] = t_val;
+    s_tsum[tid] = t_val;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            s_tmax[tid] = fmaxf(s_tmax[tid], s_tmax[tid + s]);
+            s_tsum[tid] += s_tsum[tid + s];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        long long t_end = clock64();
+        int vw = min(16, W - tx * 16);
+        int vh = min(16, H - ty * 16);
+        patch_Tmax[p] = s_tmax[0];
+        patch_Tmean[p] = s_tsum[0] / (float)max(1, vw * vh);
+        patch_cycles[p] = (int64_t)(t_end - t_start);
+    }
+}
+
+// ============================================================================
 // Kernel 2: Destination-Side Single-Pass 1-Bit Token Unified Hybrid Compositor
 // Consumes a single depth-ordered per-tile token stream containing BOTH:
 //   - bit 31 == 0: raw 2D Splat ID (standard ellipse evaluation)
@@ -461,8 +632,64 @@ void launch_associative_merge(
     );
 }
 
+void launch_preblend_patches_retinags(
+    int H, int W, int tile_w,
+    torch::Tensor patch_tile_ids, torch::Tensor patch_shard_ids,
+    torch::Tensor patch_offsets, torch::Tensor patch_splat_ids,
+    torch::Tensor means2d, torch::Tensor conics, torch::Tensor colors,
+    torch::Tensor opacities, torch::Tensor depths,
+    torch::Tensor shard_aabbs, torch::Tensor cam_params,
+    torch::Tensor patch_rgba, torch::Tensor patch_Tmax, torch::Tensor patch_Tmean,
+    torch::Tensor patch_cycles
+) {
+    int num_patches = patch_tile_ids.size(0);
+    if (num_patches == 0) return;
+    dim3 grid(num_patches);
+    dim3 block(16, 16);
+    if (patch_rgba.scalar_type() == torch::kFloat32) {
+        preblend_patches_retinags_kernel<float><<<grid, block>>>(
+            H, W, tile_w, num_patches,
+            patch_tile_ids.data_ptr<int32_t>(),
+            patch_shard_ids.data_ptr<int32_t>(),
+            patch_offsets.data_ptr<int32_t>(),
+            patch_splat_ids.data_ptr<int32_t>(),
+            means2d.data_ptr<float>(),
+            conics.data_ptr<float>(),
+            colors.data_ptr<float>(),
+            opacities.data_ptr<float>(),
+            depths.data_ptr<float>(),
+            shard_aabbs.data_ptr<float>(),
+            cam_params.data_ptr<float>(),
+            patch_rgba.data_ptr<float>(),
+            patch_Tmax.data_ptr<float>(),
+            patch_Tmean.data_ptr<float>(),
+            patch_cycles.data_ptr<int64_t>()
+        );
+    } else {
+        preblend_patches_retinags_kernel<__half><<<grid, block>>>(
+            H, W, tile_w, num_patches,
+            patch_tile_ids.data_ptr<int32_t>(),
+            patch_shard_ids.data_ptr<int32_t>(),
+            patch_offsets.data_ptr<int32_t>(),
+            patch_splat_ids.data_ptr<int32_t>(),
+            means2d.data_ptr<float>(),
+            conics.data_ptr<float>(),
+            colors.data_ptr<float>(),
+            opacities.data_ptr<float>(),
+            depths.data_ptr<float>(),
+            shard_aabbs.data_ptr<float>(),
+            cam_params.data_ptr<float>(),
+            reinterpret_cast<__half*>(patch_rgba.data_ptr<at::Half>()),
+            patch_Tmax.data_ptr<float>(),
+            patch_Tmean.data_ptr<float>(),
+            patch_cycles.data_ptr<int64_t>()
+        );
+    }
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("launch_preblend_patches", &launch_preblend_patches, "Source-side FP16 patch pre-blending");
+    m.def("launch_preblend_patches_retinags", &launch_preblend_patches_retinags, "RetinaGS per-ray spatial indicator patch pre-blending");
     m.def("launch_unified_hybrid_compositor", &launch_unified_hybrid_compositor, "Single-pass 1-bit token hybrid compositor");
     m.def("launch_associative_merge", &launch_associative_merge, "O(1) Porter-Duff associative far-patch merge");
 }

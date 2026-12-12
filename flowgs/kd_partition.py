@@ -80,3 +80,87 @@ def bsp_front_to_back_order(tree: dict, cam_pos: np.ndarray) -> list[int]:
 
     walk(tree)
     return order
+
+
+def extract_kdtree_aabbs(tree: dict, M: int) -> np.ndarray:
+    """
+    Extract the M exact disjoint 3D axis-aligned bounding boxes [lo_x, lo_y, lo_z, hi_x, hi_y, hi_z]
+    defined by the KD-Tree split planes (unbounded outer faces use +/-1e30).
+    """
+    aabbs = np.zeros((M, 6), dtype=np.float32)
+
+    def walk(node: dict, lo: np.ndarray, hi: np.ndarray):
+        if node["leaf"]:
+            sid = node["sid"]
+            aabbs[sid, :3] = lo
+            aabbs[sid, 3:] = hi
+            return
+        ax = node["axis"]
+        sp = float(node["split"])
+        hi_l = hi.copy()
+        hi_l[ax] = sp
+        lo_r = lo.copy()
+        lo_r[ax] = sp
+        walk(node["left"], lo, hi_l)
+        walk(node["right"], lo_r, hi)
+
+    walk(tree, np.full(3, -1e30, dtype=np.float64), np.full(3, 1e30, dtype=np.float64))
+    return aabbs
+
+
+def build_retinags_boundary_membership(
+    means_np: np.ndarray,
+    scales_np: np.ndarray,
+    tree: dict,
+    M: int,
+    sigma_mult: float = 3.33,
+):
+    """
+    Faithful RetinaGS boundary primitive ownership: replicate any 3D Gaussian whose
+    3D support box (center +/- sigma_mult * max_scale) straddles KD-Tree split planes
+    to every overlapped spatial sub-volume leaf m in [0, M).
+
+    Returns:
+        aabbs: float32 [M, 6] disjoint leaf sub-volume AABBs
+        g_offsets: int64 [G + 1] CSR offsets into g_shards per Gaussian
+        g_shards: int32 [E] overlapped leaf shard IDs per Gaussian
+        dup_factor: float E / G boundary replication factor
+    """
+    n_pts = means_np.shape[0]
+    rad = sigma_mult * np.max(scales_np, axis=1).astype(np.float32)
+    rad = np.nan_to_num(rad, nan=0.0, posinf=0.0, neginf=0.0)
+    aabbs = extract_kdtree_aabbs(tree, M)
+
+    leaf_g_lists: list[np.ndarray] = [np.empty(0, dtype=np.int32) for _ in range(M)]
+
+    def walk(node: dict, idx_arr: np.ndarray):
+        if idx_arr.size == 0:
+            return
+        if node["leaf"]:
+            leaf_g_lists[node["sid"]] = idx_arr
+            return
+        ax = node["axis"]
+        sp = float(node["split"])
+        c = means_np[idx_arr, ax]
+        r = rad[idx_arr]
+        left_mask = (c - r) < sp
+        right_mask = (c + r) >= sp
+        walk(node["left"], idx_arr[left_mask])
+        walk(node["right"], idx_arr[right_mask])
+
+    walk(tree, np.arange(n_pts, dtype=np.int32))
+
+    all_g = np.concatenate(leaf_g_lists) if M > 0 else np.empty(0, dtype=np.int32)
+    all_s = np.concatenate([
+        np.full(arr.size, sid, dtype=np.int32) for sid, arr in enumerate(leaf_g_lists)
+    ]) if M > 0 else np.empty(0, dtype=np.int32)
+
+    # Sort by Gaussian ID to construct CSR [g_offsets, g_shards]
+    order = np.argsort(all_g, kind="mergesort")
+    sorted_g = all_g[order]
+    g_shards = all_s[order]
+    counts = np.bincount(sorted_g, minlength=n_pts)
+    g_offsets = np.zeros(n_pts + 1, dtype=np.int64)
+    g_offsets[1:] = np.cumsum(counts, dtype=np.int64)
+    dup_factor = float(g_shards.size) / max(1, n_pts)
+    return aabbs, g_offsets, g_shards, dup_factor

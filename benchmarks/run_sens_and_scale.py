@@ -30,7 +30,8 @@ sys.path.insert(0, str(REPO))
 
 from csrc.build_ext import load_flowgs_ext
 from flowgs.io_utils import load_ply, load_test_views, cam_to_viewmat_K
-from flowgs.kd_partition import build_kdtree_microshards, bsp_front_to_back_order
+from flowgs.kd_partition import build_kdtree_microshards, bsp_front_to_back_order, build_retinags_boundary_membership
+from flowgs.stage_pipeline import make_cam_params_tensor, expand_retinags_intersections
 from flowgs.transmittance_sched import hybrid_2d_base_partition, static_grid_owners
 from flowgs.cluster_model import ClusterLinkConfig, stall_and_ratio
 from benchmarks.run_e2e_and_ablation import run_multistage_config
@@ -70,6 +71,7 @@ def project_view(means, quats, scales, sh, sh_deg, cam, target_w):
         "t_fe": t_fe, "m2d": means2d[0].contiguous(), "con": conics[0].contiguous(),
         "col": colors.contiguous(), "dep": depths[0].contiguous(), "vmask": vmask,
         "fid": fid, "itiles": itiles, "tcounts": tcounts, "cam_pos_np": cam_pos_np,
+        "cam_params": make_cam_params_tensor(vm, Kmat),
     }
 
 
@@ -121,6 +123,7 @@ def main():
         sdir = data_root / scene
         means, quats, scales, opacities, sh = load_ply(str(sdir / "point_cloud.ply"))
         means_np = means.cpu().numpy()
+        scales_np = scales.cpu().numpy()
         sh_deg = int(round(math.sqrt(sh.shape[1]))) - 1
         views_all = load_test_views(sdir, max_views=None)
         if args.num_views > 0 and args.num_views < len(views_all):
@@ -166,13 +169,31 @@ def main():
                 s_ids_np, tree, s2n_np, _ = build_kdtree_microshards(means_np, M=M, N=N)
                 s_ids_g = torch.from_numpy(s_ids_np).cuda()
                 s2n_g = torch.from_numpy(s2n_np).cuda()
+            retina_clip_aabbs, g_off_sl, g_sh_sl = None, None, None
+            if mode == "patch_only" and tree is not None:
+                aabbs_np, g_off_np, g_sh_np, _ = build_retinags_boundary_membership(
+                    means_np, scales_np, tree, M=M, sigma_mult=3.33,
+                )
+                retina_clip_aabbs = torch.from_numpy(aabbs_np).cuda()
+                g_off_sl = torch.from_numpy(g_off_np).cuda()
+                g_sh_sl = torch.from_numpy(g_sh_np).cuda()
             cfg1 = ClusterLinkConfig(num_nodes=N, bw_gbps=bw, link_eff=link_eff, rtt_alpha_us=rtt_alpha_us, concurrent_views=1)
             cfgN = ClusterLinkConfig(num_nodes=N, bw_gbps=bw, link_eff=link_eff, rtt_alpha_us=rtt_alpha_us, concurrent_views=N)
             rows = []
             for pv in proj_list:
-                g_sh = s_ids_g[pv["fid"].long()].long()
-                fe_cnt = torch.bincount(s2n_g[s_ids_g[pv["vmask"]].long()], minlength=N).cpu().numpy().astype(np.float64)
-                _, fe_r = stall_and_ratio(fe_cnt)
+                if retina_clip_aabbs is not None:
+                    fid_use, itiles_use, g_sh = expand_retinags_intersections(pv["fid"], pv["itiles"], g_off_sl, g_sh_sl)
+                    vis_ids = torch.where(pv["vmask"])[0]
+                    _, _, vis_sh = expand_retinags_intersections(vis_ids, torch.zeros_like(vis_ids), g_off_sl, g_sh_sl)
+                    fe_cnt = torch.bincount(s2n_g[vis_sh], minlength=N).cpu().numpy().astype(np.float64)
+                    fe_r = float(np.max(fe_cnt) / max(1.0, float(vis_ids.numel()) / N))
+                    rc_dict = {"shard_aabbs": retina_clip_aabbs, "cam_params": pv["cam_params"]}
+                else:
+                    fid_use, itiles_use = pv["fid"], pv["itiles"]
+                    g_sh = s_ids_g[pv["fid"].long()].long()
+                    fe_cnt = torch.bincount(s2n_g[s_ids_g[pv["vmask"]].long()], minlength=N).cpu().numpy().astype(np.float64)
+                    _, fe_r = stall_and_ratio(fe_cnt)
+                    rc_dict = None
                 if tree is None:
                     bsp_rk = torch.arange(N, dtype=torch.int32, device="cuda")
                 else:
@@ -191,11 +212,12 @@ def main():
                     H=pv["H"], W=pv["W"], tw=pv["tw"], th_n=pv["th_n"], ntiles=pv["ntiles"],
                     means2d=pv["m2d"], conics=pv["con"], colors=pv["col"],
                     opacities=opacities.contiguous(), depths=pv["dep"],
-                    fid=pv["fid"], itiles=pv["itiles"], g_shard=g_sh, shard_to_node=s2n_g, bsp_rank=bsp_rk,
+                    fid=fid_use, itiles=itiles_use, g_shard=g_sh, shard_to_node=s2n_g, bsp_rank=bsp_rk,
                     own_base_np=own, t_fe_1gpu=pv["t_fe"], fe_ratio=fe_r,
                     M=M, num_stages=W, selection_mode=mode, use_interval_split=(mode == "amortized"),
                     async_pipeline=async_p, enable_skip=skip, enable_offload=off,
                     patch_first=True, offload_frac=offload_frac, beta=beta, gamma=gamma,
+                    retinags_ray_clip=rc_dict,
                 )
                 rows.append({
                     "k1_ms": r["k1"]["total_ms"],
