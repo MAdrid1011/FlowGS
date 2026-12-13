@@ -1111,7 +1111,7 @@ def benchmark_distributed_view(
             # the helper can consume its own patch. Home splats now travel to it.
             # Owner-routed 1-copy cross-rank [z_L, z_U] interval sync (zero N-1 broadcast replication!)
             precomp_bounds = None
-            if mode == "amortized":
+            if mode in ("amortized", "raw_count"):
                 l_gt, l_gsh, l_zL, l_zU = extract_candidate_depth_intervals(
                     fid_w, it_w, gsh_w, shard_to_node, tile_owner_base, pv["dep"],
                     ntiles=ntiles, num_nodes=N, mode=mode,
@@ -1128,7 +1128,7 @@ def benchmark_distributed_view(
             sel = select_hybrid_representation(
                 fid_w, it_w, gsh_w, shard_to_node, tile_owner_base,
                 ntiles=ntiles, num_nodes=N, mode=mode,
-                use_interval_split=(mode == "amortized"),
+                use_interval_split=(mode in ("amortized", "raw_count")),
                 patch_include_local=(rc_dict is not None),
                 depths=pv["dep"], bsp_rank=bsp_rank,
                 m2d=pv["m2d"], radii=pv["radii"], tw=tw, th=th_n,
@@ -1243,7 +1243,10 @@ def benchmark_distributed_view(
 
             stream_rast.wait_stream(stream_pb)
             stream_rast.wait_stream(torch.cuda.current_stream(dev))
+            ev_rs = torch.cuda.Event(enable_timing=True)
+            ev_re = torch.cuda.Event(enable_timing=True)
             with torch.cuda.stream(stream_rast):
+                ev_rs.record(stream_rast)
                 rem_m2d, rem_con, rem_col, rem_opac, rem_dep, rem_bbox, rem_sh_fb = unpack_splats_gpu(
                     s_recv_flat, dev, stream_rast,
                 )
@@ -1316,9 +1319,6 @@ def benchmark_distributed_view(
 
                 t_tmax = torch.empty(ntiles, dtype=torch.float32, device=dev)
                 t_cyc = torch.empty(ntiles, dtype=torch.int64, device=dev)
-                ev_rs = torch.cuda.Event(enable_timing=True)
-                ev_re = torch.cuda.Event(enable_timing=True)
-                ev_rs.record(stream_rast)
                 ext.launch_unified_hybrid_compositor(
                     H, W, th_n, tw, 1 if w == 0 else 0,
                     toff, st_toks, u_m2d, u_con, u_col, u_opac,
@@ -1377,15 +1377,16 @@ def benchmark_distributed_view(
             local_ctrl = max(0.0, sync_wait_ms_acc + return_merge_ms)
             rem_ms = max(0.0, local_ms - local_fe - local_ctrl)
             if async_pipeline and W_stages > 1:
-                # Exposed backend GPU rasterization on critical path: un-overlapped Stage 0 and final Stage (W-1)
+                # Exposed backend GPU time (unpack, dedup, sort, compositor) on critical path: Stages 0 and W-1
                 exposed_be_ms = sum(
                     float(es.elapsed_time(ee))
                     for sw, es, ee in rast_events
                     if sw == 0 or sw == W_stages - 1
                 )
-                local_be = min(rem_ms, max(0.0, exposed_be_ms))
             else:
-                local_be = min(rem_ms, max(0.0, t_rast_acc))
+                # Unified GPU-event backend time (unpack, dedup, sort, compositor) across all stages
+                exposed_be_ms = sum(float(es.elapsed_time(ee)) for _, es, ee in rast_events)
+            local_be = min(rem_ms, max(0.0, exposed_be_ms))
             local_pb_comm = max(0.0, rem_ms - local_be)
             timing = torch.tensor([local_ms, local_fe, local_pb_comm, local_be, local_ctrl,
                                    sync_wait_ms_acc, *interval_waits], dtype=torch.float64)
@@ -1400,8 +1401,10 @@ def benchmark_distributed_view(
             rast_ms_list.append(critical[3])
             merge_ms_list.append(critical[4])
 
-            # Each variable-sized exchange first sends one int64 length per peer.
-            size_bytes = 8 * (N - 1) * (W_stages * (4 if mode == "amortized" else 2) + int(n_migrated > 0))
+            # Each active variable-sized exchange sends one int64 length per peer:
+            # hybrid modes run 2 interval + 2 data exchanges/stage; pure splat_only/patch_only run 1 data exchange/stage.
+            n_stage_xchg = 4 if mode in ("amortized", "raw_count") else 1
+            size_bytes = 8 * (N - 1) * (W_stages * n_stage_xchg + int(n_migrated > 0))
             total_tx_bytes += size_bytes
             traffic = torch.tensor([total_tx_bytes, payload_tx_bytes, forecast_bytes, interval_bytes,
                                     return_bytes, n_predicted, n_actual_moved_patches], dtype=torch.int64)
@@ -1661,14 +1664,14 @@ def benchmark_concurrent_batch(
             it_w = req["itiles"][mw]
             gsh_w = req["g_sh"][mw]
 
-            if mode == "amortized":
+            if mode in ("amortized", "raw_count"):
                 l_gt, l_gsh, l_zL, l_zU = extract_candidate_depth_intervals(
                     fid_w, it_w, gsh_w, shard_to_node, tile_owner_base, pv["dep"],
                     ntiles=ntiles, num_nodes=N, mode=mode,
                     m2d=pv["m2d"], radii=pv["radii"], tw=tw, th=th_n,
                 )
         precomp_bounds = None
-        if mode == "amortized":
+        if mode in ("amortized", "raw_count"):
             stream_tx.synchronize()
             precomp_bounds, _ = sync_candidate_intervals_owner_routed(
                 l_gt, l_gsh, l_zL, l_zU, tile_owner_cur, req["bsp_rank"], ntiles, rank, N, dev,
@@ -1679,7 +1682,7 @@ def benchmark_concurrent_batch(
             sel = select_hybrid_representation(
                 fid_w, it_w, gsh_w, shard_to_node, tile_owner_base,
                 ntiles=ntiles, num_nodes=N, mode=mode,
-                use_interval_split=(mode == "amortized"),
+                use_interval_split=(mode in ("amortized", "raw_count")),
                 patch_include_local=(rc_dict is not None),
                 depths=pv["dep"], bsp_rank=req["bsp_rank"],
                 m2d=pv["m2d"], radii=pv["radii"], tw=tw, th=th_n,

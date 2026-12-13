@@ -12,7 +12,7 @@ Sweeps real distributed execution across:
   - Micro-shard granularity M in {16, 64, 128, 256, 512}
   - Depth-stage count W in {1, 2, 3, 4, 6}
   - Far-stage offload budget in {0.00, 0.02, 0.05, 0.10, 0.20} (all official test views)
-  - Transmittance decay floor beta in {0.00, 0.15, 0.25, 0.40, 0.60}
+  - Transmittance decay floor beta in {0.00, 0.15, 0.25, 0.40, 0.60, 1.00}
   - Output resolution target_w in {1280, 1920, 2560, 3840} (HD, Full-HD, 2K, 4K)
 """
 from __future__ import annotations
@@ -171,7 +171,7 @@ def main():
             out["sens_M"][scene] = {str(M_val): eval_flowgs(M_val=M_val) for M_val in [16, 64, 128, 256, 512]}
             out["sens_W"][scene] = {str(W_val): eval_flowgs(W_val=W_val) for W_val in [1, 2, 3, 4, 6]}
             out["sens_offload"][scene] = {f"{f_val:.2f}": eval_flowgs(offload_frac=f_val, vlist=views_all) for f_val in [0.0, 0.02, 0.05, 0.10, 0.20]}
-            out["sens_beta"][scene] = {f"{b_val:.2f}": eval_flowgs(beta=b_val) for b_val in [0.0, 0.15, 0.25, 0.40, 0.60]}
+            out["sens_beta"][scene] = {f"{b_val:.2f}": eval_flowgs(beta=b_val) for b_val in [0.0, 0.15, 0.25, 0.40, 0.60, 1.00]}
 
         if args.mode in ("all", "scale_res"):
             out["scale_res"][scene] = {}
