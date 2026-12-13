@@ -7,7 +7,7 @@ Launches via `torchrun` across N Ethernet-connected GPUs (e.g., 16-node Jetson A
            --master_addr=$MASTER_IP --master_port=29500 \
            benchmarks/run_scale_gauss.py --data_root $FLOWGS_DATA_ROOT
 
-Applies the standard 3DGS split operator (seed 42) from 1x to 8x and executes real distributed
+Applies a synthetic density-scaling split transform (seed 42) from 1x to 8x and executes real distributed
 FlowGS, Grendel-GS, and RetinaGS across all ranks.
 """
 from __future__ import annotations

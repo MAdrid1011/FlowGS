@@ -61,7 +61,11 @@ from flowgs.kd_partition import (
     bsp_front_to_back_order,
     build_retinags_boundary_membership,
 )
-from flowgs.amortized_selector import select_hybrid_representation, extract_candidate_depth_intervals
+from flowgs.amortized_selector import (
+    select_hybrid_representation,
+    extract_candidate_depth_intervals,
+    compute_global_excl_bounds,
+)
 from flowgs.stage_pipeline import make_cam_params_tensor, expand_retinags_intersections
 from flowgs.transmittance_sched import (
     hybrid_2d_base_partition,
@@ -309,8 +313,9 @@ def pack_patch_stream_pinned(
     for d in range(N):
         cnt = int(p_cnts[d])
         if cnt > 0 and d != rank:
-            send_bufs.append(pinned[off_p:off_p + cnt].reshape(-1))
-            wire_bytes += cnt * p_data_bytes
+            buf = pinned[off_p:off_p + cnt].reshape(-1)
+            send_bufs.append(buf)
+            wire_bytes += int(buf.numel())  # exact sent wire bytes: cnt * (PATCH_HDR_BYTES + p_data_bytes)
         else:
             send_bufs.append(torch.empty(0, dtype=torch.uint8))
         off_p += cnt
@@ -368,46 +373,162 @@ def unpack_patches_gpu(recv_flat: torch.Tensor, dev: torch.device, patch_dtype: 
         )
 
 
-def sync_candidate_intervals_allgather(
+def sync_candidate_intervals_owner_routed(
     gt: torch.Tensor,
     gsh: torch.Tensor,
     zL: torch.Tensor,
     zU: torch.Tensor,
+    tile_owner: torch.Tensor,
+    bsp_rank: torch.Tensor | None,
+    ntiles: int,
+    rank: int,
     N: int,
     dev: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None, int]:
     """
-    Lightweight cross-rank synchronization of sparse candidate partial-tile depth intervals
-    `(tile_id: i32, shard_id: i32, z_L: f32, z_U: f32)` (16 B per candidate partial tile) so
-    every rank detects oblique depth-interval intrusions `[z_L, z_U]` across ALL N source nodes.
+    Owner-routed 1-copy cross-rank synchronization of sparse candidate partial-tile depth intervals
+    `(tile_id: i32, shard_id: i32, z_L: f32, z_U: f32)`.
+
+    Zero (N-1) broadcast replication:
+      1) Forward pass: each rank sends each remote candidate ONLY to its single destination tile
+         owner `dst = tile_owner[gt]` (16 B per remote candidate; 0 B for locally owned tiles).
+      2) Owner reduction: each owner combines its local + received candidates for its owned tiles
+         and runs `compute_global_excl_bounds` over all N source nodes' shards.
+      3) Reply pass: each owner returns ONLY `(excl_pref_zU: f32, excl_suff_zL: f32)` (8 B per
+         remote candidate) back to the exact source rank in matching order.
+
+    Returns `(precomputed_excl_bounds = (keys_sorted, excl_pref_zU, excl_suff_zL), exact_wire_bytes)`
+    where `exact_wire_bytes = fwd_sent_bytes + rev_sent_bytes` (24 B per remote candidate total).
     """
     n_loc = int(gt.numel())
     if n_loc > 0:
-        rec = torch.empty((n_loc, 4), dtype=torch.float32, device=dev)
-        rec[:, 0] = gt.to(torch.int32).view(torch.float32)
-        rec[:, 1] = gsh.to(torch.int32).view(torch.float32)
-        rec[:, 2] = zL.float()
-        rec[:, 3] = zU.float()
-        loc_u8 = rec.contiguous().view(torch.uint8).reshape(-1).cpu()
+        gt_l = gt.long()
+        gsh_l = gsh.long()
+        dst_all = tile_owner[gt_l].long()
+        loc_own_mask = (dst_all == rank)
+        rem_mask = ~loc_own_mask
     else:
-        loc_u8 = torch.empty(0, dtype=torch.uint8)
-    work, recv_flat, _ = start_all_to_all_async([loc_u8] * N, N)
-    work.wait()
-    n_tot = int(recv_flat.numel()) // 16
-    if n_tot == 0:
-        return (
-            torch.empty(0, dtype=torch.int32, device=dev),
-            torch.empty(0, dtype=torch.int32, device=dev),
-            torch.empty(0, dtype=torch.float32, device=dev),
-            torch.empty(0, dtype=torch.float32, device=dev),
-        )
-    all_rec = recv_flat.view(torch.float32).reshape(n_tot, 4).to(dev)
-    return (
-        all_rec[:, 0].contiguous().view(torch.int32),
-        all_rec[:, 1].contiguous().view(torch.int32),
-        all_rec[:, 2].contiguous(),
-        all_rec[:, 3].contiguous(),
-    )
+        gt_l = torch.empty(0, dtype=torch.long, device=dev)
+        gsh_l = torch.empty(0, dtype=torch.long, device=dev)
+        dst_all = torch.empty(0, dtype=torch.long, device=dev)
+        loc_own_mask = torch.empty(0, dtype=torch.bool, device=dev)
+        rem_mask = torch.empty(0, dtype=torch.bool, device=dev)
+
+    # 1) Forward 1-copy send routed strictly to `dst = tile_owner[gt]` (16 B/remote candidate)
+    fwd_send: list[torch.Tensor] = [torch.empty(0, dtype=torch.uint8) for _ in range(N)]
+    rem_keys_by_dst: list[torch.Tensor] = [torch.empty(0, dtype=torch.long, device=dev) for _ in range(N)]
+    fwd_wire_bytes = 0
+    if bool(rem_mask.any().item()):
+        r_gt = gt[rem_mask].to(torch.int32)
+        r_gsh = gsh[rem_mask].to(torch.int32)
+        r_zL = zL[rem_mask].float()
+        r_zU = zU[rem_mask].float()
+        r_dst = dst_all[rem_mask]
+        ord_d = torch.argsort(r_dst, stable=True)
+        r_gt, r_gsh, r_zL, r_zU, r_dst = r_gt[ord_d], r_gsh[ord_d], r_zL[ord_d], r_zU[ord_d], r_dst[ord_d]
+        rec = torch.empty((r_gt.numel(), 4), dtype=torch.float32, device=dev)
+        rec[:, 0] = r_gt.view(torch.float32)
+        rec[:, 1] = r_gsh.view(torch.float32)
+        rec[:, 2] = r_zL
+        rec[:, 3] = r_zU
+        rec_cpu = rec.contiguous().view(torch.uint8).reshape(r_gt.numel(), 16).cpu()
+        cnts = torch.bincount(r_dst, minlength=N).cpu().numpy()
+        off = 0
+        for d in range(N):
+            c = int(cnts[d])
+            if c > 0 and d != rank:
+                buf = rec_cpu[off:off + c].reshape(-1).contiguous()
+                fwd_send[d] = buf
+                fwd_wire_bytes += int(buf.numel())
+                rem_keys_by_dst[d] = r_gt[off:off + c].long() * 65536 + r_gsh[off:off + c].long()
+            off += c
+
+    f_work, f_recv, f_lens = start_all_to_all_async(fwd_send, N)
+    f_work.wait()
+
+    # 2) Owner computes exact global exclusive bounds for all tiles it owns across all N ranks
+    own_gt_parts, own_gsh_parts, own_zL_parts, own_zU_parts = [], [], [], []
+    if bool(loc_own_mask.any().item()):
+        own_gt_parts.append(gt[loc_own_mask].to(torch.int32))
+        own_gsh_parts.append(gsh[loc_own_mask].to(torch.int32))
+        own_zL_parts.append(zL[loc_own_mask].float())
+        own_zU_parts.append(zU[loc_own_mask].float())
+
+    src_slices: list[tuple[int, int, int]] = []  # (src_rank, start_idx, count) into received records
+    n_frecv = int(f_recv.numel()) // 16
+    if n_frecv > 0:
+        f_gpu = f_recv.view(torch.float32).reshape(n_frecv, 4).to(dev)
+        f_gt = f_gpu[:, 0].contiguous().view(torch.int32)
+        f_gsh = f_gpu[:, 1].contiguous().view(torch.int32)
+        f_zL = f_gpu[:, 2].contiguous()
+        f_zU = f_gpu[:, 3].contiguous()
+        own_gt_parts.append(f_gt)
+        own_gsh_parts.append(f_gsh)
+        own_zL_parts.append(f_zL)
+        own_zU_parts.append(f_zU)
+        pos_s = 0
+        for src_r, ln in enumerate(f_lens):
+            c = ln // 16
+            if c > 0 and src_r != rank:
+                src_slices.append((src_r, pos_s, c))
+            pos_s += c
+
+    rev_send: list[torch.Tensor] = [torch.empty(0, dtype=torch.uint8) for _ in range(N)]
+    rev_wire_bytes = 0
+    loc_keys_out = torch.empty(0, dtype=torch.long, device=dev)
+    loc_pref_out = torch.empty(0, dtype=torch.float32, device=dev)
+    loc_suff_out = torch.empty(0, dtype=torch.float32, device=dev)
+
+    if own_gt_parts:
+        all_gt = torch.cat(own_gt_parts, dim=0)
+        all_gsh = torch.cat(own_gsh_parts, dim=0)
+        all_zL = torch.cat(own_zL_parts, dim=0)
+        all_zU = torch.cat(own_zU_parts, dim=0)
+        k_own, pref_own, suff_own, _ = compute_global_excl_bounds(all_gt, all_gsh, all_zL, all_zU, bsp_rank, ntiles)
+
+        if bool(loc_own_mask.any().item()):
+            lk = gt_l[loc_own_mask] * 65536 + gsh_l[loc_own_mask]
+            lpos = torch.searchsorted(k_own, lk).clamp(0, max(0, k_own.numel() - 1))
+            loc_keys_out = lk
+            loc_pref_out = pref_own[lpos]
+            loc_suff_out = suff_own[lpos]
+
+        # 3) Reply 1-copy (excl_pref_zU, excl_suff_zL) (8 B/remote candidate) ONLY to each sender rank
+        if src_slices:
+            f_keys_all = f_gt.long() * 65536 + f_gsh.long()
+            f_pos = torch.searchsorted(k_own, f_keys_all).clamp(0, max(0, k_own.numel() - 1))
+            rep_pair = torch.stack([pref_own[f_pos], suff_own[f_pos]], dim=1).contiguous().view(torch.uint8).cpu()
+            for src_r, pos_s, c in src_slices:
+                buf = rep_pair[pos_s:pos_s + c].reshape(-1).contiguous()
+                rev_send[src_r] = buf
+                rev_wire_bytes += int(buf.numel())
+
+    r_work, r_recv, r_lens = start_all_to_all_async(rev_send, N)
+    r_work.wait()
+
+    # Combine locally owned bounds + received remote bounds into one sorted lookup table
+    out_k_parts = [loc_keys_out] if loc_keys_out.numel() > 0 else []
+    out_p_parts = [loc_pref_out] if loc_pref_out.numel() > 0 else []
+    out_s_parts = [loc_suff_out] if loc_suff_out.numel() > 0 else []
+    if int(r_recv.numel()) > 0:
+        r_gpu = r_recv.view(torch.float32).reshape(-1, 2).to(dev)
+        pos_r = 0
+        for d, ln in enumerate(r_lens):
+            c = ln // 8
+            if c > 0 and d != rank:
+                out_k_parts.append(rem_keys_by_dst[d])
+                out_p_parts.append(r_gpu[pos_r:pos_r + c, 0])
+                out_s_parts.append(r_gpu[pos_r:pos_r + c, 1])
+            pos_r += c
+
+    exact_wire_bytes = fwd_wire_bytes + rev_wire_bytes
+    if not out_k_parts:
+        return None, exact_wire_bytes
+    all_k = torch.cat(out_k_parts, dim=0)
+    all_p = torch.cat(out_p_parts, dim=0)
+    all_s = torch.cat(out_s_parts, dim=0)
+    k_ord = torch.argsort(all_k)
+    return (all_k[k_ord], all_p[k_ord], all_s[k_ord]), exact_wire_bytes
 
 
 def build_bitpacked_patch_mask(
@@ -682,6 +803,7 @@ def benchmark_distributed_view(
     times_ms = []
     fe_ms_list, pb_comm_ms_list, rast_ms_list, merge_ms_list = [], [], [], []
     bytes_mb_last = 0.0
+    payload_mb_last = 0.0
     n_migrated_last = 0
     dead_pct_last = 0.0
     final_full_rgb = None
@@ -736,6 +858,8 @@ def benchmark_distributed_view(
 
         agg_vec = torch.cat([base_w_loc, z_hist_loc], dim=0)
         dist.all_reduce(agg_vec, op=dist.ReduceOp.SUM)
+        # Ring all-reduce sent wire bytes per rank: 2 * (N - 1) / N * sizeof(agg_vec)
+        agg_wire_b = int(round(2.0 * (N - 1) / max(1, N) * agg_vec.numel() * 4))
         tc_global = agg_vec[:ntiles].numpy().astype(np.float64)
         z_hist_global = agg_vec[ntiles:].numpy().astype(np.float64)
 
@@ -786,7 +910,9 @@ def benchmark_distributed_view(
         # 2) Asynchronous Depth-Staged Pipeline (dual CUDA streams + non-blocking all_to_all + hidden Stage-0 sync)
         state_rgba = torch.zeros((H, W, 4), dtype=torch.float32, device=dev)
         out_rgb = torch.zeros((H, W, 3), dtype=torch.float32, device=dev)
-        total_tx_bytes = 0
+        # total_tx_bytes = exact sent wire bytes (all payloads + headers + owner-routed intervals + ring collectives)
+        total_tx_bytes = agg_wire_b
+        payload_tx_bytes = 0
         far_start_stage = 2 if W_stages >= 3 else 1
         alive_mask_gpu = torch.ones(ntiles, dtype=torch.bool, device=dev)
         own_far_np = own_base_np.copy()
@@ -838,7 +964,8 @@ def benchmark_distributed_view(
                         patch_first=patch_first,
                         gamma=gamma,
                     )
-                    total_tx_bytes += int(sync_payload_bytes_last)
+                    # Ring all-reduce sent wire bytes per rank for compact 3.2 KB Stage-0 control packet
+                    total_tx_bytes += int(round(2.0 * (N - 1) / max(1, N) * sync_payload_bytes_last))
                     tile_owner_cur = torch.from_numpy(own_far_np).to(dev).long()
                     helper_tiles = np.where(moved_mask & (own_far_np == rank) & (own_base_np != rank))[0]
                     if len(helper_tiles) > 0:
@@ -856,17 +983,18 @@ def benchmark_distributed_view(
             it_w = itiles[mw]
             gsh_w = g_sh[mw]
 
-            # Cross-rank sparse [z_L, z_U] interval sync so oblique overlap across distinct source nodes
-            # triggers exact narrow-interval fallback (Sec. 4.1 Fig. 5)
-            global_iv = None
+            # Owner-routed 1-copy cross-rank [z_L, z_U] interval sync (zero N-1 broadcast replication!)
+            precomp_bounds = None
             if mode == "amortized":
                 l_gt, l_gsh, l_zL, l_zU = extract_candidate_depth_intervals(
                     fid_w, it_w, gsh_w, shard_to_node, tile_owner_cur, pv["dep"],
                     ntiles=ntiles, num_nodes=N, mode=mode,
                     m2d=pv["m2d"], radii=pv["radii"], tw=tw, th=th_n,
                 )
-                global_iv = sync_candidate_intervals_allgather(l_gt, l_gsh, l_zL, l_zU, N, dev)
-                total_tx_bytes += int(l_gt.numel()) * 16
+                precomp_bounds, iv_wire_b = sync_candidate_intervals_owner_routed(
+                    l_gt, l_gsh, l_zL, l_zU, tile_owner_cur, bsp_rank, ntiles, rank, N, dev,
+                )
+                total_tx_bytes += iv_wire_b
 
             sel = select_hybrid_representation(
                 fid_w, it_w, gsh_w, shard_to_node, tile_owner_cur,
@@ -875,7 +1003,7 @@ def benchmark_distributed_view(
                 patch_include_local=(rc_dict is not None),
                 depths=pv["dep"], bsp_rank=bsp_rank,
                 m2d=pv["m2d"], radii=pv["radii"], tw=tw, th=th_n,
-                global_intervals=global_iv,
+                precomputed_excl_bounds=precomp_bounds,
                 audit_overselection=(audit_overselection and t_idx == trials),
             )
             if t_idx == trials:
@@ -896,6 +1024,7 @@ def benchmark_distributed_view(
                 stream_comm,
             )
             total_tx_bytes += s_wire_b
+            payload_tx_bytes += s_wire_b
             s_work, s_recv_flat, _ = start_all_to_all_async(s_send_bufs, N)
 
             # (2) Concurrently pre-blend Stage-w dense cores P_w on `stream_pb`
@@ -949,6 +1078,10 @@ def benchmark_distributed_view(
                 N, rank, tile_owner_cur, p_tids, p_deps, p_shs, p_rgba, p_tx_mask, stream_pb,
             )
             total_tx_bytes += p_wire_b
+            # Application payload bytes exclude the 12 B per-patch header
+            p_elem_b = 4 if patch_dtype == torch.float32 else 2
+            p_rec_b = PATCH_HDR_BYTES + 256 * 4 * p_elem_b
+            payload_tx_bytes += (p_wire_b // p_rec_b) * (256 * 4 * p_elem_b) if p_wire_b > 0 else 0
             p_work, p_recv_flat, _ = start_all_to_all_async(p_send_bufs, N)
 
             # Wait for S_w and P_w transfers and unpack onto GPU on `stream_rast`
@@ -1103,11 +1236,13 @@ def benchmark_distributed_view(
                     blk = torch.zeros((16, 16, 4), dtype=torch.float16, device=dev)
                     blk[:y1 - y0, :x1 - x0, :] = state_rgba[y0:y1, x0:x1, :].to(torch.float16)
                     patches_np[k_i] = blk.reshape(256, 4).cpu().numpy()
-                total_tx_bytes += len(ht_ids) * PATCH_DATA_BYTES
                 hdr_b = np.frombuffer(struct.pack("<i", len(ht_ids)), dtype=np.uint8)
                 tid_b = ht_ids.astype(np.int32).view(np.uint8)
                 dat_b = patches_np.view(np.uint8).reshape(-1)
-                ret_send.append(torch.from_numpy(np.concatenate([hdr_b, tid_b, dat_b]).copy()))
+                ret_buf = torch.from_numpy(np.concatenate([hdr_b, tid_b, dat_b]).copy())
+                total_tx_bytes += int(ret_buf.numel())  # exact sent wire bytes incl. 4 B count + 4 B/tile IDs
+                payload_tx_bytes += len(ht_ids) * PATCH_DATA_BYTES
+                ret_send.append(ret_buf)
 
             r_work, ret_recv, ret_lens = start_all_to_all_async(ret_send, N)
             r_work.wait()
@@ -1141,9 +1276,10 @@ def benchmark_distributed_view(
             rast_ms_list.append(t_rast_acc)
             merge_ms_list.append(sync_wait_ms_acc + (t_frame1 - t_m0) * 1000.0)
 
-        tx_sum = torch.tensor([total_tx_bytes], dtype=torch.int64)
-        dist.all_reduce(tx_sum, op=dist.ReduceOp.SUM)
-        bytes_mb_last = float(tx_sum.item()) / 1e6
+        tx_pair = torch.tensor([total_tx_bytes, payload_tx_bytes], dtype=torch.int64)
+        dist.all_reduce(tx_pair, op=dist.ReduceOp.SUM)
+        bytes_mb_last = float(tx_pair[0].item()) / 1e6
+        payload_mb_last = float(tx_pair[1].item()) / 1e6
         n_migrated_last = int(n_migrated)
         dead_pct_last = float(dead_pct)
 
@@ -1181,6 +1317,7 @@ def benchmark_distributed_view(
         "merge_ms": float(np.median(merge_ms_list)),
         "sync_payload_bytes": int(sync_payload_bytes_last),
         "total_bytes_mb": bytes_mb_last,
+        "payload_bytes_mb": payload_mb_last,
         "n_migrated": n_migrated_last,
         "w0_dead_tile_pct": dead_pct_last,
         "stage_work_fracs": stage_work_fracs,
@@ -1357,9 +1494,12 @@ def benchmark_concurrent_batch(
                     ntiles=ntiles, num_nodes=N, mode=mode,
                     m2d=pv["m2d"], radii=pv["radii"], tw=tw, th=th_n,
                 )
+        precomp_bounds = None
         if mode == "amortized":
             stream_tx.synchronize()
-            global_iv = sync_candidate_intervals_allgather(l_gt, l_gsh, l_zL, l_zU, N, dev)
+            precomp_bounds, _ = sync_candidate_intervals_owner_routed(
+                l_gt, l_gsh, l_zL, l_zU, tile_owner_cur, req["bsp_rank"], ntiles, rank, N, dev,
+            )
             stream_tx.wait_stream(torch.cuda.current_stream(dev))
 
         with torch.cuda.stream(stream_tx):
@@ -1370,7 +1510,7 @@ def benchmark_concurrent_batch(
                 patch_include_local=(rc_dict is not None),
                 depths=pv["dep"], bsp_rank=req["bsp_rank"],
                 m2d=pv["m2d"], radii=pv["radii"], tw=tw, th=th_n,
-                global_intervals=global_iv,
+                precomputed_excl_bounds=precomp_bounds,
             )
             icp = sel["isect_in_core_patch"]
             is_fb = sel["isect_is_fallback"]
@@ -1574,6 +1714,8 @@ def benchmark_concurrent_batch(
         stream_fe.synchronize()
         agg_vec = torch.cat([base_w_loc, z_hist_loc], dim=0)
         dist.all_reduce(agg_vec, op=dist.ReduceOp.SUM)
+        # Ring all-reduce sent wire bytes per rank: 2 * (N - 1) / N * sizeof(agg_vec)
+        agg_wire_b = int(round(2.0 * (N - 1) / max(1, N) * agg_vec.numel() * 4))
         tc_global = agg_vec[:ntiles].numpy().astype(np.float64)
         z_hist_global = agg_vec[ntiles:].numpy().astype(np.float64)
 

@@ -154,7 +154,7 @@ def extract_candidate_depth_intervals(
     )
 
 
-def _compute_global_excl_bounds(
+def compute_global_excl_bounds(
     gt: torch.Tensor,
     gsh: torch.Tensor,
     z_L: torch.Tensor,
@@ -223,6 +223,7 @@ def select_hybrid_representation(
     th: int | None = None,
     node_tile_rects: torch.Tensor | None = None,
     global_intervals: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    precomputed_excl_bounds: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     audit_overselection: bool = False,
 ):
     """
@@ -343,9 +344,19 @@ def select_hybrid_representation(
             loc_zL = c_deps[grp_starts]
             loc_zU = c_deps[grp_ends]
 
-            if global_intervals is not None and global_intervals[0].numel() > 0:
+            if precomputed_excl_bounds is not None and precomputed_excl_bounds[0].numel() > 0:
+                k_sorted, g_pref_zU, g_suff_zL = precomputed_excl_bounds
+                k_sorted = k_sorted.to(dev)
+                g_pref_zU = g_pref_zU.to(dev)
+                g_suff_zL = g_suff_zL.to(dev)
+                loc_keys = loc_gt * 65536 + loc_gsh
+                pos = torch.searchsorted(k_sorted, loc_keys).clamp(0, max(0, k_sorted.numel() - 1))
+                matched = k_sorted[pos] == loc_keys
+                excl_pref_zU = torch.where(matched, g_pref_zU[pos], torch.full_like(loc_zU, float("-inf")))
+                excl_suff_zL = torch.where(matched, g_suff_zL[pos], torch.full_like(loc_zL, float("inf")))
+            elif global_intervals is not None and global_intervals[0].numel() > 0:
                 g_gt, g_gsh, g_zL, g_zU = global_intervals
-                k_sorted, g_pref_zU, g_suff_zL, _ = _compute_global_excl_bounds(
+                k_sorted, g_pref_zU, g_suff_zL, _ = compute_global_excl_bounds(
                     g_gt.to(dev), g_gsh.to(dev), g_zL.to(dev), g_zU.to(dev), bsp_rank, ntiles
                 )
                 loc_keys = loc_gt * 65536 + loc_gsh
@@ -354,7 +365,7 @@ def select_hybrid_representation(
                 excl_pref_zU = torch.where(matched, g_pref_zU[pos], torch.full_like(loc_zU, float("-inf")))
                 excl_suff_zL = torch.where(matched, g_suff_zL[pos], torch.full_like(loc_zL, float("inf")))
             else:
-                k_sorted, g_pref_zU, g_suff_zL, _ = _compute_global_excl_bounds(
+                k_sorted, g_pref_zU, g_suff_zL, _ = compute_global_excl_bounds(
                     loc_gt, loc_gsh, loc_zL, loc_zU, bsp_rank, ntiles
                 )
                 loc_keys = loc_gt * 65536 + loc_gsh
