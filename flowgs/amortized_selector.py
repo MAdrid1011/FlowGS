@@ -1,4 +1,4 @@
-"""Sec 4.1: O(1) Bounding-Box Amortized Gating & Exact [z_L, z_U] Depth-Interval Fallback."""
+"""Sec 4.1: O(1) Bounding-Box Amortized Gating & Cross-Rank [z_L, z_U] Depth-Interval Fallback."""
 from __future__ import annotations
 
 import torch
@@ -32,13 +32,174 @@ def extract_rectangular_node_bounds(
     ny0.scatter_reduce_(0, flat_own, flat_y, reduce="amin", include_self=True)
     ny1.scatter_reduce_(0, flat_own, flat_y, reduce="amax", include_self=True)
 
-    # Confirm every tile's owner rectangle area equals its exact tile count (contiguous rectangle)
     counts = torch.bincount(flat_own, minlength=num_nodes)
     active = counts > 0
     area = torch.where(active, (nx1 - nx0 + 1) * (ny1 - ny0 + 1), torch.zeros_like(counts))
     if not bool((area == counts).all().item()):
         return None
     return torch.stack([nx0, nx1, ny0, ny1], dim=1)
+
+
+def _compute_amort_unit(
+    fid: torch.Tensor,
+    t_owner: torch.Tensor,
+    tile_owner: torch.Tensor,
+    num_nodes: int,
+    m2d: torch.Tensor | None = None,
+    radii: torch.Tensor | None = None,
+    tw: int | None = None,
+    th: int | None = None,
+    node_tile_rects: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, bool]:
+    """O(1) bounding-box clamp amortization for rectangular 2D partitions; exact fallback for LPT."""
+    rects = node_tile_rects
+    if rects is None and m2d is not None and radii is not None and tw is not None and th is not None:
+        rects = extract_rectangular_node_bounds(tile_owner, tw, th, num_nodes)
+
+    if rects is not None and m2d is not None and radii is not None and tw is not None and th is not None:
+        fid_l = fid.long()
+        cx = m2d[fid_l, 0]
+        cy = m2d[fid_l, 1]
+        if radii.ndim == 2 and radii.shape[1] >= 2:
+            rx = radii[fid_l, 0].float()
+            ry = radii[fid_l, 1].float()
+        else:
+            r1 = radii[fid_l].float()
+            rx, ry = r1, r1
+        tx0 = torch.floor((cx - rx) / 16.0).long().clamp(0, tw - 1)
+        tx1 = (torch.ceil((cx + rx) / 16.0).long() - 1).clamp(0, tw - 1)
+        ty0 = torch.floor((cy - ry) / 16.0).long().clamp(0, th - 1)
+        ty1 = (torch.ceil((cy + ry) / 16.0).long() - 1).clamp(0, th - 1)
+        tx1 = torch.maximum(tx1, tx0)
+        ty1 = torch.maximum(ty1, ty0)
+
+        own_r = rects[t_owner.long()]
+        ix = (torch.minimum(tx1, own_r[:, 1]) - torch.maximum(tx0, own_r[:, 0]) + 1).clamp(min=1)
+        iy = (torch.minimum(ty1, own_r[:, 3]) - torch.maximum(ty0, own_r[:, 2]) + 1).clamp(min=1)
+        return 1.0 / (ix * iy).float(), True
+
+    gn_keys = fid.long() * num_nodes + t_owner.long()
+    _, inv_gn, gn_deg = torch.unique(gn_keys, return_inverse=True, return_counts=True)
+    return 1.0 / gn_deg[inv_gn].float(), False
+
+
+def extract_candidate_depth_intervals(
+    fid: torch.Tensor,
+    itiles: torch.Tensor,
+    g_shard: torch.Tensor,
+    shard_to_node: torch.Tensor,
+    tile_owner: torch.Tensor,
+    depths: torch.Tensor,
+    ntiles: int,
+    num_nodes: int = 16,
+    b_splat: float = 48.0,
+    b_patch: float = 2048.0,
+    mode: str = "amortized",
+    m2d: torch.Tensor | None = None,
+    radii: torch.Tensor | None = None,
+    tw: int | None = None,
+    th: int | None = None,
+    node_tile_rects: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Extract this rank's compact sparse candidate partial-tile depth intervals
+    `(gt[int32], gsh[int32], z_L[float32], z_U[float32])` (16 B per candidate partial tile)
+    for lightweight cross-rank interval synchronization prior to `[z_L, z_U]` fallback splitting.
+    """
+    dev = fid.device
+    if fid.numel() == 0 or mode in ("splat_only", "patch_only"):
+        return (
+            torch.empty(0, dtype=torch.int32, device=dev),
+            torch.empty(0, dtype=torch.int32, device=dev),
+            torch.empty(0, dtype=torch.float32, device=dev),
+            torch.empty(0, dtype=torch.float32, device=dev),
+        )
+
+    t_owner = tile_owner[itiles]
+    amort_unit, _ = _compute_amort_unit(
+        fid, t_owner, tile_owner, num_nodes, m2d=m2d, radii=radii, tw=tw, th=th, node_tile_rects=node_tile_rects
+    )
+    pt_keys = g_shard.long() * ntiles + itiles.long()
+    uniq_pt, inv_pt = torch.unique(pt_keys, return_inverse=True)
+    n_pt = uniq_pt.numel()
+    amort_per_pt = torch.zeros(n_pt, dtype=torch.float32, device=dev)
+    amort_per_pt.scatter_add_(0, inv_pt, amort_unit)
+    raw_per_pt = torch.bincount(inv_pt, minlength=n_pt).float()
+
+    pt_shard = uniq_pt // ntiles
+    pt_tile = uniq_pt % ntiles
+    pt_is_remote = shard_to_node[pt_shard] != tile_owner[pt_tile]
+    n_star = b_patch / b_splat
+    pt_is_patch = pt_is_remote & ((raw_per_pt > n_star) if mode == "raw_count" else (amort_per_pt > n_star))
+
+    cand_pt_ids = torch.where(pt_is_patch)[0]
+    if cand_pt_ids.numel() == 0:
+        return (
+            torch.empty(0, dtype=torch.int32, device=dev),
+            torch.empty(0, dtype=torch.int32, device=dev),
+            torch.empty(0, dtype=torch.float32, device=dev),
+            torch.empty(0, dtype=torch.float32, device=dev),
+        )
+
+    z_all = depths[fid.long()].float()
+    zL_all = torch.full((n_pt,), float("inf"), dtype=torch.float32, device=dev)
+    zU_all = torch.full((n_pt,), float("-inf"), dtype=torch.float32, device=dev)
+    zL_all.scatter_reduce_(0, inv_pt, z_all, reduce="amin", include_self=True)
+    zU_all.scatter_reduce_(0, inv_pt, z_all, reduce="amax", include_self=True)
+    return (
+        pt_tile[cand_pt_ids].to(torch.int32),
+        pt_shard[cand_pt_ids].to(torch.int32),
+        zL_all[cand_pt_ids],
+        zU_all[cand_pt_ids],
+    )
+
+
+def _compute_global_excl_bounds(
+    gt: torch.Tensor,
+    gsh: torch.Tensor,
+    z_L: torch.Tensor,
+    z_U: torch.Tensor,
+    bsp_rank: torch.Tensor | None,
+    ntiles: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Sort all candidate `(tile, shard, z_L, z_U)` intervals globally by `(tile, bsp_rank)` and run
+    a vectorized O(log M) Hillis-Steele segmented scan to obtain each `(tile, shard)` entry's
+    exclusive predecessor max depth `excl_pref_zU` and exclusive successor min depth `excl_suff_zL`.
+    """
+    dev = gt.device
+    gt_l = gt.long()
+    gsh_l = gsh.long()
+    rk = bsp_rank[gsh_l].long() if bsp_rank is not None else gsh_l
+    tr_key = (gt_l << 16) | (rk & 0xFFFF)
+    ord_g = torch.argsort(tr_key, stable=True)
+    gt_s = gt_l[ord_g]
+    gsh_s = gsh_l[ord_g]
+    zL_s = z_L[ord_g].float()
+    zU_s = z_U[ord_g].float()
+    n_grp = int(gt_s.numel())
+
+    t_grp_cnts = torch.bincount(gt_s, minlength=ntiles)
+    max_k = int(t_grp_cnts.max().item()) if n_grp > 0 else 1
+    p_max = zU_s.clone()
+    s_min = zL_s.clone()
+    step = 1
+    while step < max_k:
+        same_p = gt_s[step:] == gt_s[:-step]
+        p_max[step:] = torch.where(same_p, torch.maximum(p_max[step:], p_max[:-step]), p_max[step:])
+        same_s = gt_s[:-step] == gt_s[step:]
+        s_min[:-step] = torch.where(same_s, torch.minimum(s_min[:-step], s_min[step:]), s_min[:-step])
+        step <<= 1
+
+    excl_pref_zU = torch.full_like(zU_s, float("-inf"))
+    excl_suff_zL = torch.full_like(zL_s, float("inf"))
+    if n_grp > 1:
+        excl_pref_zU[1:] = torch.where(gt_s[1:] == gt_s[:-1], p_max[:-1], excl_pref_zU[1:])
+        excl_suff_zL[:-1] = torch.where(gt_s[:-1] == gt_s[1:], s_min[1:], excl_suff_zL[:-1])
+    keys_sorted = gt_s * 65536 + gsh_s
+    # Sort keys_sorted for O(log G) searchsorted lookup from local groups
+    k_ord = torch.argsort(keys_sorted)
+    return keys_sorted[k_ord], excl_pref_zU[k_ord], excl_suff_zL[k_ord], gsh_s[k_ord]
 
 
 def select_hybrid_representation(
@@ -61,29 +222,18 @@ def select_hybrid_representation(
     tw: int | None = None,
     th: int | None = None,
     node_tile_rects: torch.Tensor | None = None,
+    global_intervals: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    audit_overselection: bool = False,
 ):
     """
     Classify each active intersection into:
-      - Core FP16 pre-blended patch (isect_in_core_patch == True)
-      - Narrow-interval boundary fallback splat (isect_is_fallback == True)
+      - Core FP16 pre-blended patch (`isect_in_core_patch == True`)
+      - Narrow-interval boundary fallback splat (`isect_is_fallback == True`)
       - Sparse 2D splat bypass (both False)
 
-    1) O(1) Cross-Tile Amortization (Sec 4.1 Eq. 3):
-       When 2D splat bounds (`m2d`, `radii`, `tw`, `th`) are supplied over a contiguous rectangular
-       2D screen partition, computes each intersection's destination-node tile fanout k_g(p) in
-       O(1) by clamping the splat's 2D tile bounding box [tx0, tx1] x [ty0, ty1] against node p's
-       tile rectangle [nx0, nx1] x [ny0, ny1] (no global hash/unique over splats). Falls back to
-       exact (splat, node) intersection counting for non-rectangular partitions (e.g., LPT).
-
-    2) Explicit [z_L, z_U] Depth-Interval Overlap Intrusion Fallback (Sec 4.1 Fig. 5):
-       Orders patch-candidate intersections by (tile, bsp_rank, depth), computes the exact depth
-       interval [z_L(g), z_U(g)] of every partial-tile group g = (tile, shard), runs a vectorized
-       O(log M) Hillis-Steele segmented scan to obtain each shard's exclusive predecessor max depth
-       `excl_pref_zU[g]` and exclusive successor min depth `excl_suff_zL[g]` within the same tile,
-       demotes every intruding splat with `z < excl_pref_zU[g]` or `z > excl_suff_zL[g]` to an
-       exact-depth 2D splat fallback, and promotes only interference-free dense cores (`C_core > B_patch`)
-       to 2 KB FP16 patches. This guarantees strictly disjoint core patch depth bands across all
-       shards within every tile (`max_z(core_a) <= min_z(core_b)` for all visibility-ordered `a < b`).
+    Supports cross-rank `[z_L, z_U]` depth-interval intrusion detection via `global_intervals`
+    `(all_gt, all_gsh, all_zL, all_zU)` gathered across all N ranks, guaranteeing strictly
+    disjoint dense core patches even when overlapping shards reside on distinct source nodes.
     """
     dev = fid.device
     n_isect = fid.numel()
@@ -99,6 +249,9 @@ def select_hybrid_representation(
             "patch_cand_isect_count": 0,
             "theoretical_min_mb": 0.0,
             "used_o1_bbox_clamp": False,
+            "overselect_groups": 0,
+            "total_remote_groups": 0,
+            "overselect_excess_bytes": 0.0,
         }
 
     g_node = shard_to_node[g_shard]
@@ -106,39 +259,9 @@ def select_hybrid_representation(
     is_remote = g_node != t_owner
 
     # 1) O(1) bounding-box clamp amortization (Eq. 3) when rectangular tile bounds are available
-    used_o1_bbox = False
-    rects = node_tile_rects
-    if rects is None and m2d is not None and radii is not None and tw is not None and th is not None:
-        rects = extract_rectangular_node_bounds(tile_owner, tw, th, num_nodes)
-
-    if rects is not None and m2d is not None and radii is not None and tw is not None and th is not None:
-        fid_l = fid.long()
-        cx = m2d[fid_l, 0]
-        cy = m2d[fid_l, 1]
-        if radii.ndim == 2 and radii.shape[1] >= 2:
-            rx = radii[fid_l, 0].float()
-            ry = radii[fid_l, 1].float()
-        else:
-            r1 = radii[fid_l].float()
-            rx, ry = r1, r1
-        # Match gsplat 1.5.3 tile-bounding-box convention: floor((c - r)/16) .. ceil((c + r)/16) - 1
-        tx0 = torch.floor((cx - rx) / 16.0).long().clamp(0, tw - 1)
-        tx1 = (torch.ceil((cx + rx) / 16.0).long() - 1).clamp(0, tw - 1)
-        ty0 = torch.floor((cy - ry) / 16.0).long().clamp(0, th - 1)
-        ty1 = (torch.ceil((cy + ry) / 16.0).long() - 1).clamp(0, th - 1)
-        tx1 = torch.maximum(tx1, tx0)
-        ty1 = torch.maximum(ty1, ty0)
-
-        own_r = rects[t_owner.long()]
-        ix = (torch.minimum(tx1, own_r[:, 1]) - torch.maximum(tx0, own_r[:, 0]) + 1).clamp(min=1)
-        iy = (torch.minimum(ty1, own_r[:, 3]) - torch.maximum(ty0, own_r[:, 2]) + 1).clamp(min=1)
-        amort_unit = 1.0 / (ix * iy).float()
-        used_o1_bbox = True
-    else:
-        # Exact fallback for non-rectangular tile layouts (e.g., Fine-Grained LPT)
-        gn_keys = fid.long() * num_nodes + t_owner.long()
-        _, inv_gn, gn_deg = torch.unique(gn_keys, return_inverse=True, return_counts=True)
-        amort_unit = 1.0 / gn_deg[inv_gn].float()
+    amort_unit, used_o1_bbox = _compute_amort_unit(
+        fid, t_owner, tile_owner, num_nodes, m2d=m2d, radii=radii, tw=tw, th=th, node_tile_rects=node_tile_rects
+    )
 
     # Group intersections by partial tile (m, tau)
     pt_keys = g_shard.long() * ntiles + itiles.long()
@@ -168,6 +291,9 @@ def select_hybrid_representation(
             "patch_cand_isect_count": 0,
             "theoretical_min_mb": theo_bytes / 1e6,
             "used_o1_bbox_clamp": used_o1_bbox,
+            "overselect_groups": 0,
+            "total_remote_groups": 0,
+            "overselect_excess_bytes": 0.0,
         }
 
     if mode == "patch_only":
@@ -182,7 +308,7 @@ def select_hybrid_representation(
     isect_is_cand = pt_is_patch[inv_pt]
     cand_cnt = int(isect_is_cand.sum().item())
 
-    # 2) Explicit [z_L, z_U] Depth-Interval Overlap Intrusion Fallback (Sec 4.1 Fig. 5)
+    # 2) Explicit Cross-Rank [z_L, z_U] Depth-Interval Overlap Intrusion Fallback (Sec 4.1 Fig. 5)
     if use_interval_split and cand_cnt > 0 and mode != "patch_only":
         cand_idx = torch.where(isect_is_cand)[0]
         c_tiles = itiles[cand_idx].long()
@@ -191,11 +317,8 @@ def select_hybrid_representation(
 
         if depths is not None:
             c_deps = depths[fid[cand_idx].long()].float()
-            # Sort candidate intersections by (tile, visibility_rank, depth)
-            # Pack (tile, bsp_rank) in upper bits so groups align strictly with KD-Tree pi(o)
             dep_u32 = c_deps.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
             tr_key = (c_tiles << 16) | (c_rk & 0xFFFF)
-            # Lexicographic stable sort: depth first, then (tile, bsp_rank)
             ord_d = torch.argsort(dep_u32, stable=True)
             ord_tr = torch.argsort(tr_key[ord_d], stable=True)
             c_ord = ord_d[ord_tr]
@@ -203,10 +326,8 @@ def select_hybrid_representation(
             cand_idx = cand_idx[c_ord]
             c_tiles = c_tiles[c_ord]
             c_shards = c_shards[c_ord]
-            c_rk = c_rk[c_ord]
             c_deps = c_deps[c_ord]
 
-            # Identify contiguous (tile, shard) partial-tile groups in visibility order pi(o)
             is_new_grp = torch.ones(cand_idx.numel(), dtype=torch.bool, device=dev)
             is_new_grp[1:] = (c_tiles[1:] != c_tiles[:-1]) | (c_shards[1:] != c_shards[:-1])
             grp_starts = torch.where(is_new_grp)[0]
@@ -217,37 +338,33 @@ def select_hybrid_representation(
                 grp_ends[:-1] = grp_starts[1:] - 1
             grp_ends[-1] = cand_idx.numel() - 1
 
-            # Exact per-partial-tile depth interval [z_L(g), z_U(g)] (sorted ascending by depth)
-            gt = c_tiles[grp_starts]
-            z_L = c_deps[grp_starts]
-            z_U = c_deps[grp_ends]
+            loc_gt = c_tiles[grp_starts]
+            loc_gsh = c_shards[grp_starts]
+            loc_zL = c_deps[grp_starts]
+            loc_zU = c_deps[grp_ends]
 
-            # Vectorized O(log M) Hillis-Steele segmented prefix-max(z_U) and suffix-min(z_L) per tile
-            t_grp_cnts = torch.bincount(gt, minlength=ntiles)
-            max_k = int(t_grp_cnts.max().item()) if n_grp > 0 else 1
-            p_max = z_U.clone()
-            s_min = z_L.clone()
-            step = 1
-            while step < max_k:
-                same_p = gt[step:] == gt[:-step]
-                p_max[step:] = torch.where(same_p, torch.maximum(p_max[step:], p_max[:-step]), p_max[step:])
-                same_s = gt[:-step] == gt[step:]
-                s_min[:-step] = torch.where(same_s, torch.minimum(s_min[:-step], s_min[step:]), s_min[:-step])
-                step <<= 1
+            if global_intervals is not None and global_intervals[0].numel() > 0:
+                g_gt, g_gsh, g_zL, g_zU = global_intervals
+                k_sorted, g_pref_zU, g_suff_zL, _ = _compute_global_excl_bounds(
+                    g_gt.to(dev), g_gsh.to(dev), g_zL.to(dev), g_zU.to(dev), bsp_rank, ntiles
+                )
+                loc_keys = loc_gt * 65536 + loc_gsh
+                pos = torch.searchsorted(k_sorted, loc_keys).clamp(0, max(0, k_sorted.numel() - 1))
+                matched = k_sorted[pos] == loc_keys
+                excl_pref_zU = torch.where(matched, g_pref_zU[pos], torch.full_like(loc_zU, float("-inf")))
+                excl_suff_zL = torch.where(matched, g_suff_zL[pos], torch.full_like(loc_zL, float("inf")))
+            else:
+                k_sorted, g_pref_zU, g_suff_zL, _ = _compute_global_excl_bounds(
+                    loc_gt, loc_gsh, loc_zL, loc_zU, bsp_rank, ntiles
+                )
+                loc_keys = loc_gt * 65536 + loc_gsh
+                pos = torch.searchsorted(k_sorted, loc_keys).clamp(0, max(0, k_sorted.numel() - 1))
+                excl_pref_zU = g_pref_zU[pos]
+                excl_suff_zL = g_suff_zL[pos]
 
-            excl_pref_zU = torch.full_like(z_U, float("-inf"))
-            excl_suff_zL = torch.full_like(z_L, float("inf"))
-            if n_grp > 1:
-                excl_pref_zU[1:] = torch.where(gt[1:] == gt[:-1], p_max[:-1], excl_pref_zU[1:])
-                excl_suff_zL[:-1] = torch.where(gt[:-1] == gt[1:], s_min[1:], excl_suff_zL[:-1])
-
-            # Oblique depth-intrusion interval test:
-            # Splat i in group g intrudes into an adjacent shard's depth band iff
-            # z_i < max_{h < g} z_U(h)  OR  z_i > min_{h > g} z_L(h).
             is_intruded = (c_deps < excl_pref_zU[grp_id]) | (c_deps > excl_suff_zL[grp_id])
             in_non_overlap = ~is_intruded
 
-            # Re-evaluate amortized cost over only the interference-free dense core of each group
             core_metric = torch.zeros(n_grp, dtype=torch.float32, device=dev)
             w_val = (
                 torch.ones(cand_idx.numel(), dtype=torch.float32, device=dev)
@@ -262,7 +379,6 @@ def select_hybrid_representation(
             patch_group_ids = torch.zeros(n_isect, dtype=torch.long, device=dev)
             patch_group_ids[cand_idx] = grp_id
         else:
-            # Legacy fallback when caller passes pre-sorted intersections without explicit depth tensor
             same_dense = torch.zeros(cand_idx.numel(), dtype=torch.bool, device=dev)
             same_dense[1:] = (c_tiles[1:] == c_tiles[:-1]) & (c_shards[1:] == c_shards[:-1])
             dense_run_id = torch.cumsum((~same_dense).long(), dim=0) - 1
@@ -282,6 +398,50 @@ def select_hybrid_representation(
         isect_in_core_patch = isect_is_cand
         patch_group_ids = inv_pt
 
+    # Optional Eq. (3) over-selection audit (Sec. 6.3): compares hybrid bytes vs. min(pure-splat, pure-patch)
+    # per remote (shard, destination-node) group
+    overselect_groups = 0
+    total_remote_groups = 0
+    overselect_excess_bytes = 0.0
+    if audit_overselection and bool(is_remote.any().item()):
+        r_idx = torch.where(is_remote)[0]
+        r_fid = fid[r_idx].long()
+        r_sh = g_shard[r_idx].long()
+        r_dst = t_owner[r_idx].long()
+        r_icp = isect_in_core_patch[r_idx]
+        r_pt = inv_pt[r_idx]
+        sd_keys = r_sh * num_nodes + r_dst
+        uniq_sd, inv_sd = torch.unique(sd_keys, return_inverse=True)
+        total_remote_groups = int(uniq_sd.numel())
+        # Pure splat bytes per (shard, dst): unique splats * B_splat
+        _, u_f_inv = torch.unique(sd_keys * (int(fid.max().item()) + 1) + r_fid, return_inverse=True)
+        # Map each unique (sd, fid) back to inv_sd
+        u_f_sd = torch.empty(int(u_f_inv.max().item()) + 1, dtype=torch.long, device=dev)
+        u_f_sd.scatter_(0, u_f_inv, inv_sd)
+        pure_splat_b = torch.bincount(u_f_sd, minlength=total_remote_groups).float() * b_splat
+        # Pure patch bytes per (shard, dst): unique partial tiles * B_patch
+        _, u_p_inv = torch.unique(r_pt, return_inverse=True)
+        u_p_sd = torch.empty(int(u_p_inv.max().item()) + 1, dtype=torch.long, device=dev)
+        u_p_sd.scatter_(0, u_p_inv, inv_sd)
+        pure_patch_b = torch.bincount(u_p_sd, minlength=total_remote_groups).float() * b_patch
+        # Hybrid bytes: unique non-core splats * B_splat + unique core patches * B_patch
+        hyb_b = torch.zeros(total_remote_groups, dtype=torch.float32, device=dev)
+        if bool((~r_icp).any().item()):
+            ns_m = ~r_icp
+            _, u_ns_inv = torch.unique(sd_keys[ns_m] * (int(fid.max().item()) + 1) + r_fid[ns_m], return_inverse=True)
+            u_ns_sd = torch.empty(int(u_ns_inv.max().item()) + 1, dtype=torch.long, device=dev)
+            u_ns_sd.scatter_(0, u_ns_inv, inv_sd[ns_m])
+            hyb_b += torch.bincount(u_ns_sd, minlength=total_remote_groups).float() * b_splat
+        if bool(r_icp.any().item()):
+            _, u_cp_inv = torch.unique(patch_group_ids[r_idx[r_icp]], return_inverse=True)
+            u_cp_sd = torch.empty(int(u_cp_inv.max().item()) + 1, dtype=torch.long, device=dev)
+            u_cp_sd.scatter_(0, u_cp_inv, inv_sd[r_icp])
+            hyb_b += torch.bincount(u_cp_sd, minlength=total_remote_groups).float() * b_patch
+        best_pure = torch.minimum(pure_splat_b, pure_patch_b)
+        excess = (hyb_b - best_pure).clamp(min=0.0)
+        overselect_groups = int((excess > 1.0).sum().item())
+        overselect_excess_bytes = float(excess.sum().item())
+
     fallback_cnt = cand_cnt - int(isect_in_core_patch.sum().item())
     isect_is_fallback = isect_is_cand & (~isect_in_core_patch)
     return {
@@ -293,4 +453,7 @@ def select_hybrid_representation(
         "patch_cand_isect_count": cand_cnt,
         "theoretical_min_mb": theo_bytes / 1e6,
         "used_o1_bbox_clamp": used_o1_bbox,
+        "overselect_groups": overselect_groups,
+        "total_remote_groups": total_remote_groups,
+        "overselect_excess_bytes": overselect_excess_bytes,
     }

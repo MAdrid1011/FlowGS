@@ -13,8 +13,8 @@ import torch.nn.functional as F
 from PIL import Image
 
 
-def load_ply(ply_path: str):
-    """Load standard 3DGS binary PLY checkpoint directly to CUDA tensors."""
+def load_ply(ply_path: str, device: str = "cuda"):
+    """Load standard 3DGS binary PLY checkpoint to `device` (`cuda` or `cpu` for sharded staging)."""
     with open(ply_path, "rb") as f:
         header_lines = []
         while True:
@@ -57,11 +57,11 @@ def load_ply(ply_path: str):
         sh = f_dc
 
     return (
-        torch.from_numpy(means).cuda(),
-        torch.from_numpy(quats).cuda(),
-        torch.from_numpy(scales).cuda(),
-        torch.from_numpy(opacities).cuda(),
-        torch.from_numpy(sh).cuda(),
+        torch.from_numpy(means).to(device),
+        torch.from_numpy(quats).to(device),
+        torch.from_numpy(scales).to(device),
+        torch.from_numpy(opacities).to(device),
+        torch.from_numpy(sh).to(device),
     )
 
 

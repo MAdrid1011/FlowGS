@@ -29,6 +29,8 @@ def main():
     # Enable full ablation & audit suite by default when invoked via run_e2e_and_ablation.py
     if "--ablation" not in sys.argv:
         sys.argv.append("--ablation")
+    if "--audit" not in sys.argv:
+        sys.argv.append("--audit")
     if "--out" not in sys.argv:
         sys.argv.extend(["--out", "results/e2e_and_ablation.json"])
     _run_distributed_main()

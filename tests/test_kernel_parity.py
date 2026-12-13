@@ -30,7 +30,8 @@ sys.path.insert(0, str(REPO))
 from csrc.build_ext import load_flowgs_ext
 from flowgs.io_utils import load_ply, load_test_views, cam_to_viewmat_K, compute_psnr, compute_ssim
 from flowgs.kd_partition import build_kdtree_microshards, bsp_front_to_back_order, build_retinags_boundary_membership
-from flowgs.amortized_selector import select_hybrid_representation
+from flowgs.amortized_selector import select_hybrid_representation, extract_candidate_depth_intervals
+from benchmarks.run_cluster_distributed import build_bitpacked_patch_mask
 from flowgs.stage_pipeline import run_depth_stage, make_cam_params_tensor, expand_retinags_intersections
 from flowgs.transmittance_sched import hybrid_2d_base_partition, static_grid_owners
 
@@ -115,10 +116,53 @@ def test_oblique_interval_and_o1_bbox_clamp():
     assert max_z_core0 <= min_z_core1
     # Every splat strictly inside overlap band (4.5, 5.5) must fall back to exact 2D splats
     assert bool(fb0[z0 > 4.5].all().item()) and bool(fb1[z1 < 5.5].all().item())
+
+    # Split-source cross-rank test: shard 0 on rank 1, shard 1 on rank 2, communicating ONLY
+    # compact 16 B/candidate (gt, gsh, zL, zU) intervals across ranks!
+    gt_r1, gsh_r1, zL_r1, zU_r1 = extract_candidate_depth_intervals(
+        fid[:n0], itiles[:n0], g_shard[:n0], shard_to_node, tile_owner, depths,
+        ntiles=ntiles, num_nodes=num_nodes, mode="amortized", m2d=m2d, radii=radii, tw=tw, th=th_n,
+    )
+    gt_r2, gsh_r2, zL_r2, zU_r2 = extract_candidate_depth_intervals(
+        fid[n0:], itiles[n0:], g_shard[n0:], shard_to_node, tile_owner, depths,
+        ntiles=ntiles, num_nodes=num_nodes, mode="amortized", m2d=m2d, radii=radii, tw=tw, th=th_n,
+    )
+    g_iv = (
+        torch.cat([gt_r1, gt_r2]),
+        torch.cat([gsh_r1, gsh_r2]),
+        torch.cat([zL_r1, zL_r2]),
+        torch.cat([zU_r1, zU_r2]),
+    )
+    sel_r1 = select_hybrid_representation(
+        fid[:n0], itiles[:n0], g_shard[:n0], shard_to_node, tile_owner,
+        ntiles=ntiles, num_nodes=num_nodes, mode="amortized", use_interval_split=True,
+        depths=depths, bsp_rank=bsp_rank, m2d=m2d, radii=radii, tw=tw, th=th_n,
+        global_intervals=g_iv,
+    )
+    sel_r2 = select_hybrid_representation(
+        fid[n0:], itiles[n0:], g_shard[n0:], shard_to_node, tile_owner,
+        ntiles=ntiles, num_nodes=num_nodes, mode="amortized", use_interval_split=True,
+        depths=depths, bsp_rank=bsp_rank, m2d=m2d, radii=radii, tw=tw, th=th_n,
+        global_intervals=g_iv,
+    )
+    split_fb = sel_r1["fallback_isect_count"] + sel_r2["fallback_isect_count"]
+    assert split_fb == sel_o1["fallback_isect_count"]
+    assert float(z0[sel_r1["isect_in_core_patch"]].max().item()) <= float(z1[sel_r2["isect_in_core_patch"]].min().item())
+
+    # Verify true 1-bit bit-packed mask footprint: exactly ntiles * ceil(M/8) bytes
+    mask_u8 = build_bitpacked_patch_mask(
+        torch.tensor([0, 0, 5], dtype=torch.int32, device=dev),
+        torch.tensor([0, 127, 9], dtype=torch.int32, device=dev),
+        ntiles=9480, M=128, dev=dev,
+    )
+    assert mask_u8.numel() == 9480 * 16 and mask_u8.dtype == torch.uint8
+    assert int((mask_u8[0, 0] >> 0) & 1) == 1 and int((mask_u8[0, 15] >> 7) & 1) == 1 and int((mask_u8[5, 1] >> 1) & 1) == 1
+    assert int((mask_u8[0, 0] >> 1) & 1) == 0
+
     print(
-        f"[PASS] O(1) bbox clamp & [z_L, z_U] oblique interval fallback: "
+        f"[PASS] O(1) bbox clamp, cross-rank split-source [z_L, z_U] fallback & 1-bit bit-packed mask: "
         f"core0_max_z={max_z_core0:.3f} <= core1_min_z={min_z_core1:.3f}, "
-        f"fallback={sel_o1['fallback_isect_count']}/{n_tot}"
+        f"joint_fb={sel_o1['fallback_isect_count']} == split_rank_fb={split_fb}, mask_bytes={mask_u8.numel()}"
     )
 
 

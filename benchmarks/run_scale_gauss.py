@@ -96,13 +96,15 @@ def main():
                         ext, rank, N, M_val,
                         m[f_idx], q[f_idx], s[f_idx], o[f_idx].contiguous(), sh[f_idx],
                         sh_deg, f_lsh, f_s2n, f_tree, cam, 1920,
-                        "amortized", 4, async_pipeline=True, enable_skip=True, enable_offload=True, trials=args.trials,
+                        "amortized", 4, async_pipeline=True, enable_skip=True, enable_offload=True,
+                        trials=args.trials, partition_policy="hybrid2d",
                     )
                     r_gr, _, _ = benchmark_distributed_view(
                         ext, rank, N, N,
                         m[u_idx], q[u_idx], s[u_idx], o[u_idx].contiguous(), sh[u_idx],
                         sh_deg, u_lsh, u_s2n, None, cam, 1920,
-                        "splat_only", 1, async_pipeline=False, enable_skip=False, enable_offload=False, trials=args.trials,
+                        "splat_only", 1, async_pipeline=False, enable_skip=False, enable_offload=False,
+                        trials=args.trials, partition_policy="count2d",
                     )
                     r_rt, _, _ = benchmark_distributed_view(
                         ext, rank, N, N,

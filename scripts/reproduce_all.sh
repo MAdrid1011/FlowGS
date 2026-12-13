@@ -18,11 +18,11 @@ TORCHRUN_ARGS=(
   --master_port="${MASTER_PORT}"
 )
 
-echo "=== [1/4] Full 6-Scene 138-View E2E, Quality, Breakdown, K=16 Concurrent & Ablation (NNODES=${NNODES}, rank=${NODE_RANK}) ==="
+echo "=== [1/4] Full 6-Scene 138-View E2E, Quality, FP32/FP16 & Over-Selection Audits, K=16 Concurrent & Ablation (NNODES=${NNODES}, rank=${NODE_RANK}) ==="
 torchrun "${TORCHRUN_ARGS[@]}" benchmarks/run_e2e_and_ablation.py \
   --data_root "${DATA_ROOT}" \
   --scenes bicycle garden stump treehill flowers drjohnson \
-  --max_views 0 --M 128 --W 4 --trials 5 --concurrent_views 16 \
+  --max_views 0 --M 128 --W 4 --trials 5 --concurrent_views 16 --audit \
   --out results/e2e_and_ablation.json
 
 echo "=== [2/4] Sensitivity (M, W, Offload [all views], Beta), Scale-N, Scale-BW & Resolution Scaling (HD-4K) ==="

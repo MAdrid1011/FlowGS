@@ -143,7 +143,38 @@ def main():
         csv.writer(f).writerows(rows_10_sp)
     with open(CSV_DIR / "fig10_ablation_traffic.csv", "w", newline="") as f:
         csv.writer(f).writerows(rows_10_tr)
-    print(f"[DONE] Exported paper CSV summaries to {CSV_DIR}")
+
+    # 5) Table 2 & Sec. 6.3 Audits: FP32-vs-FP16 Error Decomposition, Over-Selection & Fallback Audit
+    rows_audit = [
+        [
+            "Scene", "Views", "FlowGS_FP16_PSNR", "FlowGS_FP32Patch_PSNR", "FlowGS_vsRef_dB",
+            "Fallback_Pct", "Overselect_Group_Pct", "Overselect_Excess_MB",
+        ]
+    ]
+    for s_key, s_disp in SCENES:
+        if s_key not in data["scenes"]:
+            continue
+        vs = data["scenes"][s_key]["views"]
+        fg_psnr = float(np.mean([_mrec(v, "flowgs").get("psnr_gt", 0.0) for v in vs]))
+        fg_ref = float(np.mean([_mrec(v, "flowgs").get("psnr_vs_ref", 0.0) for v in vs]))
+        fp32_psnr = float(np.mean([
+            _mrec(v, "flowgs_fp32_patch").get("psnr_gt", fg_psnr)
+            if ("flowgs_fp32_patch" in v or ("methods" in v and "flowgs_fp32_patch" in v["methods"]))
+            else fg_psnr
+            for v in vs
+        ]))
+        fb_sum = sum(_mrec(v, "flowgs").get("fallback_isect_count", 0) for v in vs)
+        cand_sum = max(1, sum(_mrec(v, "flowgs").get("patch_cand_isect_count", 0) for v in vs))
+        ov_sum = sum(_mrec(v, "flowgs").get("overselect_groups", 0) for v in vs)
+        rem_sum = max(1, sum(_mrec(v, "flowgs").get("total_remote_groups", 0) for v in vs))
+        ov_mb = float(np.mean([_mrec(v, "flowgs").get("overselect_excess_bytes", 0.0) / 1e6 for v in vs]))
+        rows_audit.append([
+            s_disp, str(len(vs)), f"{fg_psnr:.3f}", f"{fp32_psnr:.3f}", f"{fg_ref:.2f}",
+            f"{100.0 * fb_sum / cand_sum:.2f}", f"{100.0 * ov_sum / rem_sum:.2f}", f"{ov_mb:.3f}",
+        ])
+    with open(CSV_DIR / "table2_error_decomp_audit.csv", "w", newline="") as f:
+        csv.writer(f).writerows(rows_audit)
+    print(f"[DONE] Exported paper CSV summaries & audits to {CSV_DIR}")
 
 
 if __name__ == "__main__":

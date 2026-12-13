@@ -105,6 +105,7 @@ def main():
                     "amortized", W_val, async_pipeline=(W_val > 1),
                     enable_skip=(W_val > 1), enable_offload=(W_val > 1 and offload_frac > 0),
                     patch_first=True, offload_frac=offload_frac, beta=beta, trials=args.trials,
+                    partition_policy="hybrid2d", bw_gbps=float(args.bw_label),
                 )
                 rows.append(r)
             return summarize_rows(rows)
@@ -121,20 +122,23 @@ def main():
                     ext, rank, N, M_val,
                     means[f_idx], quats[f_idx], scales[f_idx], opacities[f_idx].contiguous(), sh[f_idx],
                     sh_deg, f_lsh, f_s2n, f_tree, cam, target_w,
-                    "amortized", 4, async_pipeline=True, enable_skip=True, enable_offload=True, trials=args.trials,
+                    "amortized", 4, async_pipeline=True, enable_skip=True, enable_offload=True,
+                    trials=args.trials, partition_policy="hybrid2d", bw_gbps=float(args.bw_label),
                 )
                 r2, _, _ = benchmark_distributed_view(
                     ext, rank, N, N,
                     means[u_idx], quats[u_idx], scales[u_idx], opacities[u_idx].contiguous(), sh[u_idx],
                     sh_deg, u_lsh, u_s2n, None, cam, target_w,
-                    "splat_only", 1, async_pipeline=False, enable_skip=False, enable_offload=False, trials=args.trials,
+                    "splat_only", 1, async_pipeline=False, enable_skip=False, enable_offload=False,
+                    trials=args.trials, partition_policy="count2d", bw_gbps=float(args.bw_label),
                 )
                 r3, _, _ = benchmark_distributed_view(
                     ext, rank, N, N,
                     means[r_idx], quats[r_idx], scales[r_idx], opacities[r_idx].contiguous(), sh[r_idx],
                     sh_deg, r_lsh, r_s2n, r_tree, cam, target_w,
-                    "patch_only", 1, async_pipeline=False, enable_skip=False, enable_offload=False, trials=args.trials,
-                    partition_policy="static", retina_aabbs=r_aabbs, retina_g_off=r_off, retina_g_sh=r_sh,
+                    "patch_only", 1, async_pipeline=False, enable_skip=False, enable_offload=False,
+                    trials=args.trials, partition_policy="static", bw_gbps=float(args.bw_label),
+                    retina_aabbs=r_aabbs, retina_g_off=r_off, retina_g_sh=r_sh,
                 )
                 fg_r.append(r1); gr_r.append(r2); rt_r.append(r3)
             return {

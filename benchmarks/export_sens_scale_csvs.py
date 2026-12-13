@@ -41,6 +41,8 @@ def main() -> None:
     ]
     for sc, sdisp in scene_disp:
         for n_str in ["4", "8", "16", "32"]:
+            if sc not in d.get("scale_N", {}) or n_str not in d["scale_N"][sc]:
+                continue
             for mk, mdisp in METHODS:
                 fps = 1000.0 / d["scale_N"][sc][n_str][mk]["k1_med_ms"]
                 rows_13a.append([f"{sdisp}-{n_str}", mdisp, sdisp, n_str, f"{fps:.2f}"])
@@ -53,6 +55,8 @@ def main() -> None:
     ]
     for sc, sdisp in scene_disp:
         for bw_str in ["5", "10", "25", "40"]:
+            if sc not in d.get("scale_bw", {}) or bw_str not in d["scale_bw"][sc]:
+                continue
             for mk, mdisp in METHODS:
                 ms = d["scale_bw"][sc][bw_str][mk]["k1_med_ms"]
                 rows_13b.append([f"{sdisp}-{bw_str}", mdisp, sdisp, f"{bw_str}G", f"{ms:.2f}"])
@@ -146,11 +150,15 @@ def main() -> None:
         ]
         for sk, sdisp in scene_disp:
             for n in ["4", "8", "16", "32"]:
-                rows_18a.append([sdisp, n, f"{do['mem_N'][sk][n]['total_mb']:.2f}"])
-        floor_mb = float(np.mean([do["mem_N"][sk]["16"]["state_mb"] for sk, _ in scene_disp]))
-        avg_full_mb = float(np.mean([do["mem_N"][sk]["4"]["shard_mb"] * 4.0 for sk, _ in scene_disp]))
-        for n_i, n in [(4, "4"), (8, "8"), (16, "16"), (32, "32")]:
-            rows_18a.append(["Asymptote", n, f"{avg_full_mb / n_i + floor_mb:.2f}"])
+                if sk in do.get("mem_N", {}) and n in do["mem_N"][sk]:
+                    rows_18a.append([sdisp, n, f"{do['mem_N'][sk][n]['total_mb']:.2f}"])
+        avail_m = [do["mem_N"][sk] for sk, _ in scene_disp if sk in do.get("mem_N", {}) and do["mem_N"][sk]]
+        if avail_m:
+            first_n = next(iter(avail_m[0].keys()))
+            floor_mb = float(np.mean([m[first_n]["state_mb"] for m in avail_m if first_n in m]))
+            avg_full_mb = float(np.mean([m[first_n]["shard_mb"] * float(first_n) for m in avail_m if first_n in m]))
+            for n_i, n in [(4, "4"), (8, "8"), (16, "16"), (32, "32")]:
+                rows_18a.append(["Asymptote", n, f"{avg_full_mb / n_i + floor_mb:.2f}"])
         write_csv(CSV_DIR / "fig18a_oh_mem.csv", rows_18a)
 
         rows_18b = [
@@ -161,7 +169,8 @@ def main() -> None:
         ]
         for sk, sdisp in scene_disp:
             for n in ["4", "8", "16", "32"]:
-                rows_18b.append([sdisp, n, f"{do['ctrl_N'][sk][n]:.2f}"])
+                if sk in do.get("ctrl_N", {}) and n in do["ctrl_N"][sk]:
+                    rows_18b.append([sdisp, n, f"{do['ctrl_N'][sk][n]:.2f}"])
         for n_i, n in [(4, "4"), (8, "8"), (16, "16"), (32, "32")]:
             rows_18b.append(["Asymptote", n, f"{25.0 * np.log2(n_i) + 60.0:.2f}"])
         write_csv(CSV_DIR / "fig18b_oh_ctrl.csv", rows_18b)
