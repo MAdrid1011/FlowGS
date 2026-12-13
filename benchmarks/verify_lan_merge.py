@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Live Multi-Board Jetson AGX Orin Network Calibration & Associative Merge Verification.
+Live Multi-Board Jetson AGX Orin Pairwise Ethernet Patch-Transfer & Associative Merge Verifier.
 
 1) Measures real TCP/IP RTT startup latency alpha (us) and effective link throughput across
    FlowGS payload sizes (2 KB sync/return patch, 16 KB, 64 KB, 256 KB, 1 MB, 4 MB).
@@ -163,7 +163,7 @@ def main():
     p.add_argument("--role", choices=["server", "client"], required=True)
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=29580)
-    p.add_argument("--out", default="results/multinode_net_calib.json")
+    p.add_argument("--out", default="results/lan_merge_verify.json")
     args = p.parse_args()
     if args.role == "server":
         run_server(args.host, args.port)

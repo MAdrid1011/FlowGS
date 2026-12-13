@@ -42,8 +42,15 @@ def main() -> None:
     rank, N = init_distributed()
     ext = load_flowgs_ext()
     data_root = Path(args.data_root)
+    out_p = Path(args.out)
     M = max(128, 8 * N)
-    out = {"world_size": N, "mem_N": {}, "ctrl_N": {}, "kd_scale": {}}
+    if rank == 0 and out_p.exists():
+        out = json.loads(out_p.read_text())
+    else:
+        out = {}
+    out["world_size"] = N
+    for k in ["mem_N", "ctrl_N", "kd_scale"]:
+        out.setdefault(k, {})
 
     with torch.no_grad():
         for sc in args.scenes:
@@ -59,13 +66,11 @@ def main() -> None:
             shard_mb = (total_fp32_bytes / float(N)) / 1e6
             state_mb = (H * W * 4 * 4) / 1e6
             mask_kb = (ntiles * M / 8.0 + ntiles * 2.0) / 1024.0
-            out["mem_N"][sc] = {
-                str(N): {
-                    "shard_mb": round(shard_mb, 3),
-                    "state_mb": round(state_mb, 3),
-                    "mask_kb": round(mask_kb, 2),
-                    "total_mb": round(shard_mb + state_mb + mask_kb / 1024.0, 3),
-                }
+            out["mem_N"].setdefault(sc, {})[str(N)] = {
+                "shard_mb": round(shard_mb, 3),
+                "state_mb": round(state_mb, 3),
+                "mask_kb": round(mask_kb, 2),
+                "total_mb": round(shard_mb + state_mb + mask_kb / 1024.0, 3),
             }
 
             # 2) Live Ethernet Stage-0 tree sync (`dist.all_reduce`) + CUDA `launch_associative_merge`
@@ -99,10 +104,10 @@ def main() -> None:
                 torch.cuda.synchronize()
                 mts.append(ev0.elapsed_time(ev1) * 1000.0)
             merge_us = float(np.median(mts))
-            out["ctrl_N"][sc] = {str(N): round(sync_us + merge_us, 2)}
+            out["ctrl_N"].setdefault(sc, {})[str(N)] = round(sync_us + merge_us, 2)
 
             # 3) Offline KD-Tree build time across 1x-8x Gaussian counts (Rank 0)
-            out["kd_scale"][sc] = {}
+            out["kd_scale"].setdefault(sc, {})
             if rank == 0:
                 for fac in [1, 2, 4, 6, 8]:
                     m_d, _, _, _, _ = densify_scene(bm, bq, bs, bo, bsh, fac)
@@ -113,7 +118,7 @@ def main() -> None:
                         t_runs.append(bt)
                     out["kd_scale"][sc][f"{fac}x"] = {
                         "n_gauss": int(m_d.shape[0]),
-                        "kd_build_s": round(float(np.median(t_runs)), 3),
+                        "kd_s": round(float(np.median(t_runs)), 3),
                     }
                     if fac > 1:
                         del m_d

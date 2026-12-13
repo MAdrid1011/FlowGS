@@ -154,20 +154,29 @@ def compute_ssim(img1: torch.Tensor, img2: torch.Tensor, window_size: int = 11) 
 
 
 class LPIPSEvaluator:
-    """Optional official VGG-LPIPS evaluator (uses local cached torchvision + lpipsPyTorch if available)."""
+    """Official VGG-LPIPS evaluator backed by `lpips` (fallback: `lpipsPyTorch`)."""
 
     def __init__(self, extra_paths: tuple[str, ...] = ()):
         self._fn = None
+        self._mode = None
         for p in extra_paths:
             if Path(p).is_dir() and p not in sys.path:
                 sys.path.insert(0, p)
         try:
-            from lpipsPyTorch.modules.lpips import LPIPS  # type: ignore
-            self._model = LPIPS(net_type="vgg", version="0.1").cuda().eval()
+            import lpips  # type: ignore
+            self._model = lpips.LPIPS(net="vgg", verbose=False).cuda().eval()
+            self._mode = "lpips"
             self._fn = self._eval_impl
         except Exception:
-            self._model = None
-            self._fn = None
+            try:
+                from lpipsPyTorch.modules.lpips import LPIPS  # type: ignore
+                self._model = LPIPS(net_type="vgg", version="0.1").cuda().eval()
+                self._mode = "lpipsPyTorch"
+                self._fn = self._eval_impl
+            except Exception as exc:
+                self._model = None
+                self._fn = None
+                self._err = exc
 
     @property
     def available(self) -> bool:
@@ -177,9 +186,12 @@ class LPIPSEvaluator:
     def _eval_impl(self, img1: torch.Tensor, img2: torch.Tensor) -> float:
         x = img1.clamp(0.0, 1.0).permute(2, 0, 1).unsqueeze(0).float()
         y = img2.clamp(0.0, 1.0).permute(2, 0, 1).unsqueeze(0).float()
+        if self._mode == "lpips":
+            x = x * 2.0 - 1.0
+            y = y * 2.0 - 1.0
         return float(self._model(x, y).item())
 
     def __call__(self, img1: torch.Tensor, img2: torch.Tensor) -> float:
         if self._fn is None:
-            return float("nan")
+            raise RuntimeError(f"VGG-LPIPS unavailable (install `lpips` via requirements.txt): {self._err}")
         return self._fn(img1, img2)

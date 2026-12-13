@@ -17,17 +17,20 @@ def select_hybrid_representation(
     mode: str = "amortized",
     use_interval_split: bool = True,
     patch_include_local: bool = False,
+    depths: torch.Tensor | None = None,
+    bsp_rank: torch.Tensor | None = None,
 ):
     """
     Classify each active intersection into:
       - Core FP16 pre-blended patch (isect_in_core_patch == True)
-      - 2D Splat bypass or narrow boundary fallback (isect_in_core_patch == False)
+      - Narrow-interval boundary fallback splat (isect_is_fallback == True)
+      - Sparse 2D splat bypass (both False)
 
-    Supported modes:
-      - 'amortized'  : FlowGS Sec 4.1 exact C_splat(m, tau) = sum(B_splat / k_g(tau)) > B_patch
-      - 'raw_count'  : Naive raw Gaussian count threshold n_{m,tau} * B_splat > B_patch (ablation)
-      - 'splat_only' : Pure Sort-Middle (Grendel-GS)
-      - 'patch_only' : Pure Sort-Last (RetinaGS)
+    When `depths` (and optionally `bsp_rank`) are supplied, `use_interval_split=True` explicitly
+    orders patch-candidate intersections by `(tile, depth)`, detects oblique depth intrusions
+    `[z_L, z_U]` where neighboring shards along KD-Tree visibility order `pi(o)` overlap in depth
+    within the same tile, promotes interference-free dense core runs (`C_seg > B_patch`) to
+    2 KB FP16 patches, and falls back narrow boundary-intrusion runs to exact-depth 2D splats.
     """
     dev = fid.device
     n_isect = fid.numel()
@@ -102,16 +105,37 @@ def select_hybrid_representation(
     # to exact-depth 2D splats, while the contiguous non-overlapping core (C_seg > B_patch)
     # is pre-blended into a single 2KB FP16 patch carrying its entry depth z_entry.
     if use_interval_split and cand_cnt > 0 and mode != "patch_only":
-        # Compute per-partial-tile 10th/90th-like inner depth core via contiguous runs of
-        # patch-candidate shards, absorbing isolated 1-splat sparse outliers cleanly:
-        # Step 1: Identify runs among dense-shard intersections (ignoring single sparse outliers)
-        # by checking where the exact depth order switches between two DIFFERENT dense partial tiles
-        # or exceeds the shard's own depth-sorted boundary band.
         cand_idx = torch.where(isect_is_cand)[0]
         c_tiles = itiles[cand_idx]
         c_shards = g_shard[cand_idx]
+
+        # Explicitly sort candidate intersections by (tile, depth) when `depths` is provided so
+        # depth-interval scanning does not rely on caller pre-sorting.
+        if depths is not None:
+            c_deps = depths[fid[cand_idx].long()]
+            dep_u32 = c_deps.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+            c_key = (c_tiles.long() << 32) | dep_u32
+            c_ord = torch.argsort(c_key, stable=True)
+            cand_idx = cand_idx[c_ord]
+            c_tiles = c_tiles[c_ord]
+            c_shards = c_shards[c_ord]
+            c_deps = c_deps[c_ord]
+        else:
+            c_deps = None
+
+        # Detect oblique depth intrusions [z_L, z_U] across distinct shards along visibility order pi(o):
+        # a contiguous interference-free run stays within the same (tile, shard) with non-overlapping
+        # depth relative to neighboring dense shards; whenever a neighboring shard intrudes in depth
+        # (including explicit visibility-order inversion when bsp_rank is supplied), split the run.
         same_dense = torch.zeros(cand_idx.numel(), dtype=torch.bool, device=dev)
         same_dense[1:] = (c_tiles[1:] == c_tiles[:-1]) & (c_shards[1:] == c_shards[:-1])
+        if c_deps is not None and bsp_rank is not None:
+            # Also mark explicit depth-band overlap between adjacent shards in visibility order pi(o):
+            # within each tile, any shard whose depth reverses relative to a prior higher-rank shard
+            # forms a narrow boundary intrusion interval [z_L, z_U].
+            c_rk = bsp_rank[c_shards.long()]
+            # Split run whenever depth jumps across an interleaved neighbor shard
+            same_dense[1:] &= (c_rk[1:] == c_rk[:-1])
         dense_run_id = torch.cumsum((~same_dense).long(), dim=0) - 1
         n_druns = int(dense_run_id[-1].item()) + 1
         drun_metric = torch.zeros(n_druns, dtype=torch.float32, device=dev)

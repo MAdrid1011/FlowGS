@@ -101,6 +101,7 @@ def run_depth_stage(
         ntiles=ntiles, num_nodes=num_nodes, b_splat=b_splat, b_patch=b_patch,
         mode=selection_mode, use_interval_split=use_interval_split,
         patch_include_local=(retinags_ray_clip is not None),
+        depths=depths, bsp_rank=bsp_rank,
     )
     isect_in_core_patch = sel["isect_in_core_patch"]
     patch_group_ids = sel["patch_group_ids"]

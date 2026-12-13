@@ -23,13 +23,16 @@ FlowGS/
 │   ├── run_sens_and_scale.py      # Multi-node sensitivity (M, W, offload, beta) & resolution/cluster/bandwidth scaling driver
 │   ├── run_scale_gauss.py         # Multi-node 1x-8x Gaussian density stress test (up to 49.1M Gaussians / 11.58 GB FP32)
 │   ├── run_overhead_scaling.py    # Multi-node HBM footprint, live Ethernet sync+merge, and offline KD-Tree build profiler
-│   ├── calib_multinode_net.py     # Pairwise Ethernet LAN 2 KB FP16 patch transfer & CUDA associative merge verifier
+│   ├── verify_lan_merge.py        # Pairwise Ethernet LAN 2 KB FP16 patch transfer & CUDA associative merge verifier
 │   ├── export_golden_csvs.py      # Export paper E2E, quality, breakdown, ablation & mechanism CSV datasets
 │   └── export_sens_scale_csvs.py  # Export paper scalability & sensitivity CSV datasets
 ├── scripts/
-│   ├── kick_the_tires.sh          # Fast (~2 min) live 2-rank torchrun smoke verification on 1 Jetson AGX Orin
+│   ├── kick_the_tires.sh          # Fast (~3 min) kernel parity suite + live 2-rank torchrun smoke test on 1 AGX Orin
 │   ├── run_cluster_16node.sh      # 16-node Jetson AGX Orin 64GB torchrun cluster launcher
+│   ├── shape_bandwidth.sh         # Linux tc token-bucket Ethernet rate shaping helper (e.g., 5 GbE sweep)
 │   └── reproduce_all.sh           # Full 16-node (or 4-32 node) cluster reproduction & CSV export pipeline
+├── tests/
+│   └── test_kernel_parity.py      # Differential parity vs. gsplat 1.5.3, merge exactness, global quantile & offload test
 ├── results/                       # Output directory populated at runtime by evaluators (no pre-baked logs committed)
 ├── Makefile
 ├── requirements.txt
@@ -65,9 +68,9 @@ NNODES=16 NODE_RANK=<r> MASTER_ADDR=<RANK0_IP> make reproduce DATA_ROOT=$FLOWGS_
 To sweep cluster strong scaling across $N \in \{4, 8, 16, 32\}$, pass `NNODES=4|8|16|32` to `make cluster-run` or `make overhead`. For pairwise Ethernet LAN 2 KB FP16 patch transfer and CUDA associative merge verification:
 ```bash
 # Receiver node:
-python3 benchmarks/calib_multinode_net.py --role server --port 29580
+python3 benchmarks/verify_lan_merge.py --role server --port 29580
 # Sender node:
-python3 benchmarks/calib_multinode_net.py --role client --host <PEER_IP> --port 29580
+python3 benchmarks/verify_lan_merge.py --role client --host <PEER_IP> --port 29580
 ```
 
 ## License

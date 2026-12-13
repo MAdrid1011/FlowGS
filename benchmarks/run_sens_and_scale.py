@@ -60,21 +60,25 @@ def main():
     p.add_argument("--scenes", nargs="+", default=["bicycle", "garden", "drjohnson"])
     p.add_argument("--num_views", type=int, default=12)
     p.add_argument("--trials", type=int, default=5)
+    p.add_argument("--mode", choices=["all", "scale_N", "scale_bw", "sens", "scale_res"], default="all")
+    p.add_argument("--bw_label", default="10", help="Active Ethernet rate label in GbE (5, 10, 25, or 40)")
     p.add_argument("--out", default="results/sens_and_scale.json")
     args = p.parse_args()
 
     rank, N = init_distributed()
     ext = load_flowgs_ext()
     data_root = Path(args.data_root)
-    out = {
-        "world_size": N,
-        "config": vars(args),
-        "sens_M": {},
-        "sens_W": {},
-        "sens_offload": {},
-        "sens_beta": {},
-        "scale_res": {},
-    }
+    out_p = Path(args.out)
+
+    # Merge into existing sens_and_scale.json across multi-size (4/8/16/32) and multi-rate (5/10/25/40 GbE) runs
+    if rank == 0 and out_p.exists():
+        out = json.loads(out_p.read_text())
+    else:
+        out = {}
+    out["world_size"] = N
+    out["config"] = vars(args)
+    for k in ["sens_M", "sens_W", "sens_offload", "sens_beta", "scale_N", "scale_bw", "scale_res"]:
+        out.setdefault(k, {})
 
     for scene in args.scenes:
         sdir = data_root / scene
@@ -105,69 +109,68 @@ def main():
                 rows.append(r)
             return summarize_rows(rows)
 
-        # 1) Micro-shard granularity M
-        out["sens_M"][scene] = {}
-        for M_val in [16, 64, 128, 256, 512]:
-            out["sens_M"][scene][str(M_val)] = eval_flowgs(M_val=M_val)
-
-        # 2) Depth-stage count W
-        out["sens_W"][scene] = {}
-        for W_val in [1, 2, 3, 4, 6]:
-            out["sens_W"][scene][str(W_val)] = eval_flowgs(W_val=W_val)
-
-        # 3) Offload budget across ALL official test views
-        out["sens_offload"][scene] = {}
-        for f_val in [0.0, 0.02, 0.05, 0.10, 0.20]:
-            out["sens_offload"][scene][f"{f_val:.2f}"] = eval_flowgs(offload_frac=f_val, vlist=views_all)
-
-        # 4) Transmittance decay floor beta
-        out["sens_beta"][scene] = {}
-        for b_val in [0.0, 0.15, 0.25, 0.40, 0.60]:
-            out["sens_beta"][scene][f"{b_val:.2f}"] = eval_flowgs(beta=b_val)
-
-        # 5) Resolution scaling HD -> 4K (FlowGS vs. Grendel-GS vs. RetinaGS)
-        out["scale_res"][scene] = {}
-        parts_def = prepare_rank_partitions(means, quats, scales, opacities, sh, rank, N, max(128, 8 * N))
-        f_idx, f_lsh, f_s2n, f_tree = parts_def["flow"]
-        u_idx, u_lsh, u_s2n, _ = parts_def["unif"]
-        r_idx, r_lsh, r_s2n, r_tree, r_aabbs, r_off, r_sh = parts_def["retina"]
-        for tw_val in [1280, 1920, 2560, 3840]:
+        def eval_triple(target_w=1920):
+            M_val = max(128, 8 * N)
+            parts = prepare_rank_partitions(means, quats, scales, opacities, sh, rank, N, M_val)
+            f_idx, f_lsh, f_s2n, f_tree = parts["flow"]
+            u_idx, u_lsh, u_s2n, _ = parts["unif"]
+            r_idx, r_lsh, r_s2n, r_tree, r_aabbs, r_off, r_sh = parts["retina"]
             fg_r, gr_r, rt_r = [], [], []
             for cam, _ in views:
                 r1, _, _ = benchmark_distributed_view(
-                    ext, rank, N, max(128, 8 * N),
+                    ext, rank, N, M_val,
                     means[f_idx], quats[f_idx], scales[f_idx], opacities[f_idx].contiguous(), sh[f_idx],
-                    sh_deg, f_lsh, f_s2n, f_tree, cam, tw_val,
+                    sh_deg, f_lsh, f_s2n, f_tree, cam, target_w,
                     "amortized", 4, async_pipeline=True, enable_skip=True, enable_offload=True, trials=args.trials,
                 )
                 r2, _, _ = benchmark_distributed_view(
                     ext, rank, N, N,
                     means[u_idx], quats[u_idx], scales[u_idx], opacities[u_idx].contiguous(), sh[u_idx],
-                    sh_deg, u_lsh, u_s2n, None, cam, tw_val,
+                    sh_deg, u_lsh, u_s2n, None, cam, target_w,
                     "splat_only", 1, async_pipeline=False, enable_skip=False, enable_offload=False, trials=args.trials,
                 )
                 r3, _, _ = benchmark_distributed_view(
                     ext, rank, N, N,
                     means[r_idx], quats[r_idx], scales[r_idx], opacities[r_idx].contiguous(), sh[r_idx],
-                    sh_deg, r_lsh, r_s2n, r_tree, cam, tw_val,
+                    sh_deg, r_lsh, r_s2n, r_tree, cam, target_w,
                     "patch_only", 1, async_pipeline=False, enable_skip=False, enable_offload=False, trials=args.trials,
                     partition_policy="static", retina_aabbs=r_aabbs, retina_g_off=r_off, retina_g_sh=r_sh,
                 )
                 fg_r.append(r1); gr_r.append(r2); rt_r.append(r3)
-            out["scale_res"][scene][str(tw_val)] = {
+            return {
                 "flowgs": summarize_rows(fg_r),
                 "grendel": summarize_rows(gr_r),
                 "retinags": summarize_rows(rt_r),
             }
+
+        if args.mode in ("all", "scale_N"):
+            out["scale_N"].setdefault(scene, {})[str(N)] = eval_triple(target_w=1920)
             if rank == 0:
-                print(f"[{scene} Res={tw_val}] FlowGS={out['scale_res'][scene][str(tw_val)]['flowgs']['k1_med_ms']:.2f}ms", flush=True)
+                print(f"[{scene} N={N}] FlowGS={out['scale_N'][scene][str(N)]['flowgs']['k1_med_ms']:.2f}ms", flush=True)
+
+        if args.mode in ("all", "scale_bw"):
+            out["scale_bw"].setdefault(scene, {})[str(args.bw_label)] = eval_triple(target_w=1920)
+            if rank == 0:
+                print(f"[{scene} BW={args.bw_label}G] FlowGS={out['scale_bw'][scene][str(args.bw_label)]['flowgs']['k1_med_ms']:.2f}ms", flush=True)
+
+        if args.mode in ("all", "sens"):
+            out["sens_M"][scene] = {str(M_val): eval_flowgs(M_val=M_val) for M_val in [16, 64, 128, 256, 512]}
+            out["sens_W"][scene] = {str(W_val): eval_flowgs(W_val=W_val) for W_val in [1, 2, 3, 4, 6]}
+            out["sens_offload"][scene] = {f"{f_val:.2f}": eval_flowgs(offload_frac=f_val, vlist=views_all) for f_val in [0.0, 0.02, 0.05, 0.10, 0.20]}
+            out["sens_beta"][scene] = {f"{b_val:.2f}": eval_flowgs(beta=b_val) for b_val in [0.0, 0.15, 0.25, 0.40, 0.60]}
+
+        if args.mode in ("all", "scale_res"):
+            out["scale_res"][scene] = {}
+            for tw_val in [1280, 1920, 2560, 3840]:
+                out["scale_res"][scene][str(tw_val)] = eval_triple(target_w=tw_val)
+                if rank == 0:
+                    print(f"[{scene} Res={tw_val}] FlowGS={out['scale_res'][scene][str(tw_val)]['flowgs']['k1_med_ms']:.2f}ms", flush=True)
 
         del means, quats, scales, opacities, sh
         gc.collect()
         torch.cuda.empty_cache()
 
     if rank == 0:
-        out_p = Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(out, indent=2))
         print(f"[DONE] Saved {N}-node sensitivity & scalability results to {out_p}", flush=True)

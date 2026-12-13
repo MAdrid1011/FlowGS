@@ -1,5 +1,8 @@
 torch>=2.4.0
-gsplat==1.5.3
-numpy>=1.26.0
+torchvision>=0.18.0
+numpy>=1.24.0
 pillow>=10.0.0
-matplotlib>=3.8.0
+plyfile>=1.0.3
+gsplat==1.5.3
+lpips>=0.1.4
+ninja>=1.11.0

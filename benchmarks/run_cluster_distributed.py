@@ -485,7 +485,8 @@ def benchmark_distributed_view(
         pv = run_local_frontend(local_means, local_quats, local_scales, local_sh, sh_deg, cam, target_w)
         W, H, tw, th_n, ntiles = pv["W"], pv["H"], pv["tw"], pv["th_n"], pv["ntiles"]
 
-        # Piggyback global view-depth quantile cutpoints (12 B) onto base-partition tile-count all-reduce
+        # Exact global view-depth quantile cutpoints via 256-bin log-depth histogram piggybacked
+        # onto the base-partition tile-count all-reduce (1 KB payload, exact global weighted CDF).
         if mode == "patch_only" and retina_g_off is not None and retina_g_sh is not None:
             fid, itiles, g_sh = expand_retinags_intersections(pv["fid"], pv["itiles"], retina_g_off, retina_g_sh)
             my_sh_mask = (shard_to_node[g_sh] == rank)
@@ -497,23 +498,34 @@ def benchmark_distributed_view(
             g_sh = local_shards[fid.long()].long()
             rc_dict = None
 
-        q_cnt = max(0, W_stages - 1)
-        if q_cnt > 0 and fid.numel() > 0:
-            z_isect = pv["dep"][fid.long()]
-            step_sub = max(1, z_isect.numel() // 16384)
-            z_sub = z_isect[::step_sub]
-            q_loc = torch.tensor(
-                [float(torch.quantile(z_sub, s / float(W_stages)).item()) for s in range(1, W_stages)],
-                dtype=torch.float32,
-            )
+        z_isect = pv["dep"][fid.long()] if fid.numel() > 0 else torch.empty(0, dtype=torch.float32, device=dev)
+        n_hist_bins = 256
+        log_z_min, log_z_max = -4.0, 7.0  # covers view depths [0.018, 1096.6] smoothly
+        if W_stages > 1 and z_isect.numel() > 0:
+            lz = torch.log(z_isect.clamp(min=math.exp(log_z_min), max=math.exp(log_z_max)))
+            b_idx = ((lz - log_z_min) / (log_z_max - log_z_min) * n_hist_bins).long().clamp(0, n_hist_bins - 1)
+            z_hist_loc = torch.bincount(b_idx, minlength=n_hist_bins).float().cpu()
         else:
-            z_isect = pv["dep"][fid.long()] if fid.numel() > 0 else torch.empty(0, dtype=torch.float32, device=dev)
-            q_loc = torch.zeros(q_cnt, dtype=torch.float32)
+            z_hist_loc = torch.zeros(n_hist_bins, dtype=torch.float32)
 
-        agg_vec = torch.cat([pv["tcounts"].float().cpu(), q_loc], dim=0)
+        agg_vec = torch.cat([pv["tcounts"].float().cpu(), z_hist_loc], dim=0)
         dist.all_reduce(agg_vec, op=dist.ReduceOp.SUM)
         tc_global = agg_vec[:ntiles].numpy().astype(np.float64)
-        q_cuts = (agg_vec[ntiles:] / float(N)).tolist() if q_cnt > 0 else []
+        z_hist_global = agg_vec[ntiles:].numpy().astype(np.float64)
+
+        q_cuts = []
+        if W_stages > 1 and float(z_hist_global.sum()) > 0.0:
+            cdf = np.cumsum(z_hist_global) / float(z_hist_global.sum())
+            bin_edges = np.linspace(log_z_min, log_z_max, n_hist_bins + 1)
+            for s in range(1, W_stages):
+                target_q = s / float(W_stages)
+                bi = int(np.searchsorted(cdf, target_q))
+                bi = max(0, min(n_hist_bins - 1, bi))
+                c_lo = cdf[bi - 1] if bi > 0 else 0.0
+                c_hi = cdf[bi]
+                frac = (target_q - c_lo) / max(1e-9, c_hi - c_lo)
+                log_cut = bin_edges[bi] + np.clip(frac, 0.0, 1.0) * (bin_edges[bi + 1] - bin_edges[bi])
+                q_cuts.append(float(math.exp(log_cut)))
 
         if partition_policy == "static" or mode == "patch_only":
             own_base_np = static_grid_owners(th_n, tw, N)
@@ -614,6 +626,7 @@ def benchmark_distributed_view(
                 ntiles=ntiles, num_nodes=N, mode=mode,
                 use_interval_split=(mode == "amortized"),
                 patch_include_local=(rc_dict is not None),
+                depths=pv["dep"], bsp_rank=bsp_rank,
             )
             icp = sel["isect_in_core_patch"]
             is_fb = sel["isect_is_fallback"]
@@ -785,6 +798,7 @@ def benchmark_distributed_view(
                     sel_f = select_hybrid_representation(
                         fid[far_m], itiles[far_m], g_sh[far_m], shard_to_node, tile_owner_base,
                         ntiles=ntiles, num_nodes=N, mode=mode, use_interval_split=(mode == "amortized"),
+                        depths=pv["dep"], bsp_rank=bsp_rank,
                     )
                     icp_f = sel_f["isect_in_core_patch"]
                     rs_loc = torch.bincount(itiles[far_m][~icp_f], minlength=ntiles).float().cpu()
@@ -868,6 +882,12 @@ def benchmark_distributed_view(
         dead_pct_last = float(dead_pct)
 
         if t_idx == trials - 1:
+            # Exact global per-stage active intersection distribution for load-balance audit
+            st_cnt_loc = torch.bincount(isect_stage.long(), minlength=W_stages).float().cpu() if fid.numel() > 0 else torch.zeros(W_stages, dtype=torch.float32)
+            dist.all_reduce(st_cnt_loc, op=dist.ReduceOp.SUM)
+            st_sum = max(1.0, float(st_cnt_loc.sum().item()))
+            stage_work_fracs = [round(float(x) / st_sum, 4) for x in st_cnt_loc.tolist()]
+
             cyc_cpu = tile_cyc_accum.cpu()
             dist.all_reduce(cyc_cpu, op=dist.ReduceOp.SUM)
             last_tile_cyc_global = cyc_cpu.numpy().astype(np.float64)
@@ -890,6 +910,7 @@ def benchmark_distributed_view(
         "total_bytes_mb": bytes_mb_last,
         "n_migrated": n_migrated_last,
         "w0_dead_tile_pct": dead_pct_last,
+        "stage_work_fracs": stage_work_fracs,
     }
     if rank == 0 and final_full_rgb is not None:
         if ref_img is not None:
@@ -980,6 +1001,76 @@ def prepare_rank_partitions(means, quats, scales, opacities, sh, rank: int, N: i
     }
 
 
+def benchmark_concurrent_batch(
+    ext,
+    rank: int,
+    N: int,
+    M: int,
+    local_means,
+    local_quats,
+    local_scales,
+    local_opacities,
+    local_sh,
+    sh_deg: int,
+    local_shards: torch.Tensor,
+    shard_to_node: torch.Tensor,
+    tree: dict | None,
+    cams: list[dict],
+    target_w: int,
+    mode: str,
+    W_stages: int,
+    concurrent_k: int = 16,
+    async_pipeline: bool = True,
+    enable_skip: bool = True,
+    enable_offload: bool = True,
+    offload_frac: float = 0.05,
+    beta: float = 0.25,
+    gamma: float = 20.0,
+    partition_policy: str = "count2d",
+    retina_aabbs: torch.Tensor | None = None,
+    retina_g_off: torch.Tensor | None = None,
+    retina_g_sh: torch.Tensor | None = None,
+) -> dict:
+    """
+    Execute real closed-loop K-view concurrent multi-view batch serving across all N ranks
+    (default K = 16 concurrent camera requests per batch), reporting batch wall-clock latency,
+    aggregate cluster FPS (K * 1000 / batch_ms), and batch P95 latency.
+    """
+    n_cams = len(cams)
+    if n_cams == 0 or concurrent_k <= 1:
+        return {}
+    batch_ms_list = []
+    # Slide a K-view concurrent request window across the test view sequence
+    num_batches = max(1, min(n_cams, 8))
+    for b_idx in range(num_batches):
+        batch_cams = [cams[(b_idx + k) % n_cams] for k in range(concurrent_k)]
+        torch.cuda.synchronize()
+        dist.barrier()
+        t_b0 = time.perf_counter()
+        prev_cyc = None
+        for cam_k in batch_cams:
+            _, _, prev_cyc = benchmark_distributed_view(
+                ext, rank, N, M,
+                local_means, local_quats, local_scales, local_opacities, local_sh,
+                sh_deg, local_shards, shard_to_node, tree, cam_k, target_w,
+                mode, W_stages, async_pipeline=async_pipeline,
+                enable_skip=enable_skip, enable_offload=enable_offload,
+                offload_frac=offload_frac, beta=beta, gamma=gamma,
+                trials=1, partition_policy=partition_policy, prev_tile_cyc=prev_cyc,
+                retina_aabbs=retina_aabbs, retina_g_off=retina_g_off, retina_g_sh=retina_g_sh,
+            )
+        torch.cuda.synchronize()
+        dist.barrier()
+        batch_ms_list.append((time.perf_counter() - t_b0) * 1000.0)
+    med_b = float(np.median(batch_ms_list))
+    return {
+        "concurrent_k": int(concurrent_k),
+        "batch_med_ms": med_b,
+        "batch_p95_ms": float(np.percentile(batch_ms_list, 95)),
+        "agg_fps": float(concurrent_k * 1000.0 / max(1e-6, med_b)),
+    }
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--data_root", default=os.environ.get("FLOWGS_DATA_ROOT", "./data"))
@@ -992,6 +1083,7 @@ def main():
     p.add_argument("--beta", type=float, default=0.25)
     p.add_argument("--gamma", type=float, default=20.0)
     p.add_argument("--trials", type=int, default=5)
+    p.add_argument("--concurrent_views", type=int, default=1, help="Set K=16 for concurrent multi-view batch serving")
     p.add_argument("--ablation", action="store_true", help="Also run full 5-step decoupled ablation & audits")
     p.add_argument("--out", default="results/cluster_distributed.json")
     args = p.parse_args()
@@ -1094,10 +1186,44 @@ def main():
                     f"Grendel={row['grendel_hist']['med_ms']:5.2f}ms | Retina={row['retinags']['med_ms']:5.2f}ms",
                     flush=True,
                 )
+        conc_out = {}
+        if args.concurrent_views > 1:
+            all_cams = [c for c, _ in views]
+            conc_out["flowgs"] = benchmark_concurrent_batch(
+                ext, rank, N, args.M,
+                means[f_idx], quats[f_idx], scales[f_idx], opacities[f_idx].contiguous(), sh[f_idx],
+                sh_deg, f_lsh, f_s2n, f_tree, all_cams, args.target_w,
+                "amortized", args.W, concurrent_k=args.concurrent_views,
+                async_pipeline=True, enable_skip=True, enable_offload=True,
+                offload_frac=args.offload_frac, beta=args.beta, gamma=args.gamma,
+            )
+            conc_out["grendel_hist"] = benchmark_concurrent_batch(
+                ext, rank, N, N,
+                means[u_idx], quats[u_idx], scales[u_idx], opacities[u_idx].contiguous(), sh[u_idx],
+                sh_deg, u_lsh, u_s2n, None, all_cams, args.target_w,
+                "splat_only", 1, concurrent_k=args.concurrent_views,
+                async_pipeline=False, enable_skip=False, enable_offload=False, partition_policy="hist2d",
+            )
+            conc_out["lpt"] = benchmark_concurrent_batch(
+                ext, rank, N, N,
+                means[u_idx], quats[u_idx], scales[u_idx], opacities[u_idx].contiguous(), sh[u_idx],
+                sh_deg, u_lsh, u_s2n, None, all_cams, args.target_w,
+                "splat_only", 1, concurrent_k=args.concurrent_views,
+                async_pipeline=False, enable_skip=False, enable_offload=False, partition_policy="lpt",
+            )
+            conc_out["retinags"] = benchmark_concurrent_batch(
+                ext, rank, N, N,
+                means[r_idx], quats[r_idx], scales[r_idx], opacities[r_idx].contiguous(), sh[r_idx],
+                sh_deg, r_lsh, r_s2n, r_tree, all_cams, args.target_w,
+                "patch_only", 1, concurrent_k=args.concurrent_views,
+                async_pipeline=False, enable_skip=False, enable_offload=False, partition_policy="static",
+                retina_aabbs=r_aabbs, retina_g_off=r_off, retina_g_sh=r_sh,
+            )
         results["scenes"][scene] = {
             "num_gaussians": int(means.shape[0]),
             "kd_build_time_s": parts["kd_build_s"],
             "retinags_boundary_dup_factor": parts["ret_dup"],
+            "concurrent": conc_out,
             "views": scene_rows,
         }
 

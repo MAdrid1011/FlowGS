@@ -18,18 +18,18 @@ TORCHRUN_ARGS=(
   --master_port="${MASTER_PORT}"
 )
 
-echo "=== [1/4] Full 6-Scene 138-View E2E, Quality, Breakdown & Decoupled Ablation (NNODES=${NNODES}, rank=${NODE_RANK}) ==="
+echo "=== [1/4] Full 6-Scene 138-View E2E, Quality, Breakdown, K=16 Concurrent & Ablation (NNODES=${NNODES}, rank=${NODE_RANK}) ==="
 torchrun "${TORCHRUN_ARGS[@]}" benchmarks/run_e2e_and_ablation.py \
   --data_root "${DATA_ROOT}" \
   --scenes bicycle garden stump treehill flowers drjohnson \
-  --max_views 0 --M 128 --W 4 --trials 5 \
+  --max_views 0 --M 128 --W 4 --trials 5 --concurrent_views 16 \
   --out results/e2e_and_ablation.json
 
-echo "=== [2/4] Sensitivity (M, W, Offload [all views], Beta) & Resolution Scaling (HD-4K) ==="
+echo "=== [2/4] Sensitivity (M, W, Offload [all views], Beta), Scale-N, Scale-BW & Resolution Scaling (HD-4K) ==="
 torchrun "${TORCHRUN_ARGS[@]}" benchmarks/run_sens_and_scale.py \
   --data_root "${DATA_ROOT}" \
   --scenes bicycle garden drjohnson \
-  --num_views 12 --trials 5 \
+  --num_views 12 --trials 5 --mode all --bw_label "${BW_LABEL:-10}" \
   --out results/sens_and_scale.json
 
 echo "=== [3/4] 1x-8x Gaussian Density Stress Test (up to 49.1M) & Overhead Scaling ==="

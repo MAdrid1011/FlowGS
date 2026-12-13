@@ -94,6 +94,8 @@ __global__ void preblend_patches_kernel(
                     float alpha = fminf(0.999f, s_op[i] * __expf(-sigma));
                     if (alpha >= (1.0f / 255.0f)) {
                         float next_T = T * (1.0f - alpha);
+                        // Exact gsplat 1.5.3 / Kerbl et al. early-exit rule: terminate before
+                        // accumulating when next_T <= 1e-4f (verified >85 dB parity in tests/test_kernel_parity.py).
                         if (next_T <= 1e-4f) {
                             T = next_T;
                             done = true;
@@ -266,6 +268,7 @@ __global__ void preblend_patches_retinags_kernel(
                             float alpha = fminf(0.999f, s_op[i] * __expf(-sigma));
                             if (alpha >= (1.0f / 255.0f)) {
                                 float next_T = T * (1.0f - alpha);
+                                // Exact gsplat 1.5.3 early-exit rule (verified in tests/test_kernel_parity.py).
                                 if (next_T <= 1e-4f) {
                                     T = next_T;
                                     done = true;
@@ -423,6 +426,7 @@ __global__ void unified_hybrid_compositor_kernel(
                             float alpha = fminf(0.999f, s_op[i] * __expf(-sigma));
                             if (alpha >= (1.0f / 255.0f)) {
                                 float next_T = T * (1.0f - alpha);
+                                // Exact gsplat 1.5.3 early-exit rule (verified in tests/test_kernel_parity.py).
                                 if (next_T <= 1e-4f) {
                                     T = next_T;
                                     done = true;
