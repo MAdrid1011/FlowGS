@@ -197,6 +197,22 @@ class RuntimeTests(unittest.TestCase):
         finally:
             sel_mod._compute_amort_unit = orig_amort
 
+    def test_patch_first_vs_agnostic_controlled(self):
+        owners = np.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=np.int32)
+        t = np.ones(8)
+        cyc = np.array([20000.0] * 8)
+        tok = np.array([100.0] * 8)
+        rs = np.array([400.0, 20.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0])
+        rp = np.array([0.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        rx = np.array([400.0, 20.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0])
+        pkt_pf = sum(rt.pack_stage0_sync_compact(r, 2, 8, owners, t, cyc, tok, rs, rp, 0.5, 8.65, 0.25, 0.25, 20.0, rx_splats=rx, patch_first=True) for r in range(2))
+        pkt_ag = sum(rt.pack_stage0_sync_compact(r, 2, 8, owners, t, cyc, tok, rs, rp, 0.5, 8.65, 0.25, 0.25, 20.0, rx_splats=rx, patch_first=False) for r in range(2))
+        _, g_pf, x_pf, p_pf, _ = rt.unpack_stage0_sync_compact(pkt_pf, 2, 8, owners, 0.25)
+        _, g_ag, x_ag, _, _ = rt.unpack_stage0_sync_compact(pkt_ag, 2, 8, owners, 0.25)
+        self.assertEqual(int(p_pf[1]), 6)
+        self.assertAlmostEqual(float(x_pf.sum()), float(x_ag.sum()), places=3)
+        self.assertAlmostEqual(float(g_pf.sum()), float(g_ag.sum()), places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

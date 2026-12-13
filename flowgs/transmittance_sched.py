@@ -128,32 +128,9 @@ def schedule_far_offload(
     n_migrated = 0
 
     advertised = np.ones(ntiles, dtype=bool) if candidate_mask is None else candidate_mask
-    if not patch_first:
-        # True Splat-Agnostic baseline (Fig. 11b): balances predicted GPU compute cycles
-        # without patch-vs-splat bandwidth awareness.
-        tile_cost = pred_rem_cyc.copy()
-        node_load = np.bincount(own_far, weights=tile_cost, minlength=num_nodes).astype(np.float64)
-        for _ in range(k_budget):
-            src = int(np.argmax(node_load))
-            dst = int(np.argmin(node_load))
-            if src == dst or (node_load[src] - node_load[dst]) <= 1.0e5:
-                break
-            cand = np.where((own_far == src) & advertised & (~moved) & (tile_cost > 4.0e4))[0]
-            if len(cand) == 0:
-                break
-            feas = cand[tile_cost[cand] < (node_load[src] - node_load[dst]) * 0.95]
-            if len(feas) == 0:
-                break
-            best = feas[int(np.argmax(tile_cost[feas]))]
-            own_far[best] = dst
-            node_load[src] -= tile_cost[best]
-            node_load[dst] += tile_cost[best]
-            moved[best] = True
-            n_migrated += 1
-        sync_bytes = math.ceil(ntiles / 8.0) + 8 * num_nodes + 4 * n_migrated
-        return own_far, moved, n_migrated, int(sync_bytes)
 
-    # Multi-stage water-fill path (default in full pipeline) or single-stage fallback
+    # Unified water-fill path shared identically by Patch-First and Splat-Agnostic controls
+    # (identical cost model, receive slack, bipartite roles, and safety margins).
     if stage_costs_list is not None and stage_patch_list is not None and stage_rx_list is not None and len(stage_costs_list) > 0:
         costs_list = stage_costs_list
         patch_list = stage_patch_list
@@ -216,10 +193,14 @@ def schedule_far_offload(
             break
 
         c_si = costs_list[si]
-        # Strict Sec 5.2 Patch-First: migrate ONLY tiles carrying far-stage pre-blended 2KB patches
-        cand = np.where((own_far == src) & advertised & (~moved) & (c_si > ret_unit * 0.9) & (patch_list[si] > 0))[0]
-        if len(cand) == 0:
-            cand = np.where((own_far == src) & advertised & (~moved) & (c_si > ret_unit * 0.9) & (tot_patch > 0))[0]
+        if patch_first:
+            # Strict Sec 5.2 Patch-First: migrate ONLY tiles carrying far-stage pre-blended 2KB patches
+            cand = np.where((own_far == src) & advertised & (~moved) & (c_si > ret_unit * 0.9) & (patch_list[si] > 0))[0]
+            if len(cand) == 0:
+                cand = np.where((own_far == src) & advertised & (~moved) & (c_si > ret_unit * 0.9) & (tot_patch > 0))[0]
+        else:
+            # Controlled Splat-Agnostic: identical cost model & slack guard, without patch filtering/weighting
+            cand = np.where((own_far == src) & advertised & (~moved) & (c_si > ret_unit * 0.9))[0]
         if len(cand) == 0:
             break
 
@@ -229,7 +210,7 @@ def schedule_far_offload(
         if not np.any(safe_all):
             break
         v_idx = np.where(safe_all)[0]
-        score = c_si[cand[v_idx]] * (1.0 + 3.0 * patch_share[cand[v_idx]])
+        score = c_si[cand[v_idx]] * (1.0 + 3.0 * patch_share[cand[v_idx]]) if patch_first else c_si[cand[v_idx]]
         best = cand[v_idx[int(np.argmax(score))]]
 
         own_far[best] = dst

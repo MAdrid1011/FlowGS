@@ -339,7 +339,8 @@ __global__ void unified_hybrid_compositor_kernel(
     float* __restrict__ state_rgba,        // [H, W, 4] persistent (R,G,B,T)
     float* __restrict__ out_rgb,           // [H, W, 3]
     float* __restrict__ tile_Tmax,         // [num_tiles]
-    int64_t* __restrict__ tile_cycles      // [num_tiles]
+    int64_t* __restrict__ tile_cycles,     // [num_tiles]
+    const uint8_t* __restrict__ tile_active_mask
 ) {
     int tx = blockIdx.x;
     int ty = blockIdx.y;
@@ -347,6 +348,13 @@ __global__ void unified_hybrid_compositor_kernel(
     int lx = threadIdx.x;
     int ly = threadIdx.y;
     int tid = ly * 16 + lx;
+    if (tile_active_mask != nullptr && tile_active_mask[tile_id] == 0) {
+        if (tid == 0) {
+            tile_Tmax[tile_id] = 0.0f;
+            tile_cycles[tile_id] = 0;
+        }
+        return;
+    }
     int px = tx * 16 + lx;
     int py = ty * 16 + ly;
     bool inside = (px < W && py < H);
@@ -354,6 +362,10 @@ __global__ void unified_hybrid_compositor_kernel(
     int range_start = tile_token_offsets[tile_id];
     int range_end = tile_token_offsets[tile_id + 1];
     int n_tokens = range_end - range_start;
+    if (!is_first_wave && n_tokens == 0) {
+        if (tid == 0) tile_cycles[tile_id] = 0;
+        return;
+    }
 
     float acc_r = 0.0f, acc_g = 0.0f, acc_b = 0.0f, T = 1.0f;
     if (!is_first_wave && inside) {
@@ -527,11 +539,15 @@ void launch_unified_hybrid_compositor(
     torch::Tensor tile_token_offsets, torch::Tensor tile_tokens,
     torch::Tensor means2d, torch::Tensor conics, torch::Tensor colors, torch::Tensor opacities,
     torch::Tensor patch_rgba, torch::Tensor state_rgba, torch::Tensor out_rgb,
-    torch::Tensor tile_Tmax, torch::Tensor tile_cycles
+    torch::Tensor tile_Tmax, torch::Tensor tile_cycles,
+    torch::Tensor tile_active_mask = torch::Tensor()
 ) {
     dim3 grid(tile_w, tile_h);
     dim3 block(16, 16);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const uint8_t* mask_ptr = (tile_active_mask.defined() && tile_active_mask.numel() > 0)
+        ? tile_active_mask.data_ptr<uint8_t>()
+        : nullptr;
     if (patch_rgba.scalar_type() == torch::kFloat32) {
         const float* p_ptr = (patch_rgba.numel() > 0) ? patch_rgba.data_ptr<float>() : nullptr;
         unified_hybrid_compositor_kernel<float><<<grid, block, 0, stream>>>(
@@ -546,7 +562,8 @@ void launch_unified_hybrid_compositor(
             state_rgba.data_ptr<float>(),
             out_rgb.data_ptr<float>(),
             tile_Tmax.data_ptr<float>(),
-            tile_cycles.data_ptr<int64_t>()
+            tile_cycles.data_ptr<int64_t>(),
+            mask_ptr
         );
     } else {
         const __half* p_ptr = (patch_rgba.numel() > 0)
@@ -564,7 +581,8 @@ void launch_unified_hybrid_compositor(
             state_rgba.data_ptr<float>(),
             out_rgb.data_ptr<float>(),
             tile_Tmax.data_ptr<float>(),
-            tile_cycles.data_ptr<int64_t>()
+            tile_cycles.data_ptr<int64_t>(),
+            mask_ptr
         );
     }
 }
@@ -705,6 +723,16 @@ void launch_preblend_patches_retinags(
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("launch_preblend_patches", &launch_preblend_patches, "Source-side FP16 patch pre-blending");
     m.def("launch_preblend_patches_retinags", &launch_preblend_patches_retinags, "RetinaGS per-ray spatial indicator patch pre-blending");
-    m.def("launch_unified_hybrid_compositor", &launch_unified_hybrid_compositor, "Single-pass 1-bit token hybrid compositor");
+    m.def(
+        "launch_unified_hybrid_compositor",
+        &launch_unified_hybrid_compositor,
+        "Single-pass 1-bit token hybrid compositor",
+        py::arg("H"), py::arg("W"), py::arg("tile_h"), py::arg("tile_w"), py::arg("is_first_wave"),
+        py::arg("tile_token_offsets"), py::arg("tile_tokens"),
+        py::arg("means2d"), py::arg("conics"), py::arg("colors"), py::arg("opacities"),
+        py::arg("patch_rgba"), py::arg("state_rgba"), py::arg("out_rgb"),
+        py::arg("tile_Tmax"), py::arg("tile_cycles"),
+        py::arg("tile_active_mask") = torch::Tensor()
+    );
     m.def("launch_associative_merge", &launch_associative_merge, "O(1) Porter-Duff associative far-patch merge");
 }

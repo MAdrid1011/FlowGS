@@ -153,9 +153,12 @@ def main():
             continue
         vs = data["scenes"][s_key]["views"]
         for m_key, tag, disp in [("retinags", "R", "RetinaGS"), ("grendel_hist", "G", "Grendel-GS"), ("flowgs", "F", "FlowGS")]:
-            fe, pb_cm, be, mg = (float(np.mean([v[m_key][k] for v in vs]))
-                                 for k in ("fe_ms", "pb_comm_ms", "be_ms", "merge_ms"))
-            for seg_name, seg_val in [("Frontend", fe), ("Pre-blend+Comm", pb_cm), ("Backend", be), ("Sync/Merge", mg)]:
+            fe = float(np.mean([v[m_key]["fe_ms"] for v in vs]))
+            pb = float(np.mean([v[m_key].get("pb_ms", 0.0) for v in vs]))
+            cm = float(np.mean([v[m_key].get("comm_ms", v[m_key].get("pb_comm_ms", 0.0) - v[m_key].get("pb_ms", 0.0)) for v in vs]))
+            be = float(np.mean([v[m_key]["be_ms"] for v in vs]))
+            sw = float(np.mean([v[m_key].get("sync_wait_ms", v[m_key].get("merge_ms", 0.0)) for v in vs]))
+            for seg_name, seg_val in [("Frontend", fe), ("Pre-blend", pb), ("Comm.", max(0.0, cm)), ("Backend", be), ("Sync/Wait", sw)]:
                 rows_9a.append([f"{s_disp}-{tag}", s_disp, tag, "Latency", seg_name, f"{seg_val:.3f}"])
             rows_9b.append([s_disp, disp, f"{float(np.mean([_bytes_mb(v, m_key) for v in vs])):.2f}"])
         lb_vals = [float(v["flowgs"].get("theoretical_min_mb", 0.0)) for v in vs]

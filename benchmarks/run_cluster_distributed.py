@@ -613,8 +613,6 @@ def pack_stage0_sync_compact(
     eff_bytes_per_ms = (eff_bw_gbps * 1e9 / 8.0) / 1e3
     received_s = rem_s_est if rx_splats is None else rx_splats
     rem_rx_ms = (received_s * 48.0 + rem_p_est * 2060.0) / max(eff_bytes_per_ms, 1.0)
-    if not patch_first:
-        rem_rx_ms.fill(0)  # the agnostic control ranks and balances GPU work alone
     # Zero out dead tiles
     alive_my = my_tiles[w0_tmax_loc[my_tiles] > 1e-4]
 
@@ -622,25 +620,29 @@ def pack_stage0_sync_compact(
     node_pair[rank, 0] = float(pred_gpu_ms[alive_my].sum()) if len(alive_my) > 0 else 0.0
     node_pair[rank, 1] = float(rem_rx_ms[alive_my].sum()) if len(alive_my) > 0 else 0.0
 
-    # 3) Top-k_per_rank straggler candidate records (4 B each: tile_id u16 + joint_cost_us u16)
-    #    Use int32 tensor so dist.all_reduce(SUM) aggregates non-overlapping per-rank slots losslessly.
+    # 3) Top-k_per_rank straggler candidate records (4 B each):
+    #    u16[0] = tile_id + 1 (0 means empty)
+    #    u16[1] = (min(15, patch_cnt) << 12) | clamp(round(joint_us / 8), 1, 4095)
+    #    Preserves real quantized per-tile patch count (0..15) and joint cost up to 32.76 ms.
     cand_u16 = np.zeros((k_slots, 2), dtype=np.uint16)
     if k_per_rank and len(alive_my) > 0:
         joint_ms = pred_gpu_ms[alive_my] + rem_rx_ms[alive_my]
-        # Only advertise real far work. The agnostic control ignores patch flags.
-        has_p = rem_p_est[alive_my] > 0
-        eligible = np.flatnonzero(has_p if patch_first else (pred_gpu_ms[alive_my] > 0))
-        cost = joint_ms if patch_first else pred_gpu_ms[alive_my]
-        top_ord = eligible[np.argsort(-cost[eligible], kind="stable")[:k_per_rank]]
+        p_cnt = rem_p_est[alive_my]
+        has_p = p_cnt > 0
+        eligible = np.flatnonzero(has_p if patch_first else (joint_ms > 0))
+        if patch_first and len(eligible) > 0:
+            p_share = np.clip((p_cnt * 2060.0 / max(eff_bytes_per_ms, 1.0)) / np.maximum(rem_rx_ms[alive_my], 1e-6), 0.0, 1.0)
+            score = joint_ms * (1.0 + 3.0 * p_share)
+        else:
+            score = joint_ms
+        top_ord = eligible[np.argsort(-score[eligible], kind="stable")[:k_per_rank]]
         slot0 = rank * k_per_rank
         for j, idx_m in enumerate(top_ord):
             tid = int(alive_my[idx_m])
-            # Pack (tile_id + 1) in [0] so 0 means empty; pack joint_us (clamped 1..32767) | (has_p << 15) in [1]
-            q_us = int(np.clip(round(joint_ms[idx_m] * 1000.0), 1, 32767))  # 1 us resolution up to 32.767 ms
-            if has_p[idx_m]:
-                q_us |= 0x8000
+            q_8us = int(np.clip(round(joint_ms[idx_m] * 1000.0 / 8.0), 1, 4095))
+            q_p = int(np.clip(round(float(p_cnt[idx_m])), 0, 15))
             cand_u16[slot0 + j, 0] = np.uint16(tid + 1)
-            cand_u16[slot0 + j, 1] = np.uint16(q_us)
+            cand_u16[slot0 + j, 1] = np.uint16((q_p << 12) | q_8us)
 
     # Disjoint skip bits and candidate slots share a single int32 SUM with node loads in microseconds.
     skip_pad = ((skip_bytes + 3) // 4) * 4
@@ -693,14 +695,14 @@ def unpack_stage0_sync_compact(
             continue
         tid = tid_p1 - 1
         raw_q = int(cand_u16[slot, 1])
-        has_p = (raw_q & 0x8000) != 0
-        joint_ms = (raw_q & 0x7FFF) / 1000.0
+        p_cnt_q = (raw_q >> 12) & 0xF
+        joint_ms = ((raw_q & 0x0FFF) * 8.0) / 1000.0
         r_own = int(own_base_np[tid])
         tot_r = max(node_gpu_ms[r_own] + node_rx_ms[r_own], 1e-6)
         rx_frac = node_rx_ms[r_own] / tot_r
         pred_gpu_ms[tid] = joint_ms * (1.0 - rx_frac)
         rem_rx_ms[tid] = joint_ms * rx_frac
-        rem_patch_cnt[tid] = 1.0 if has_p else 0.0
+        rem_patch_cnt[tid] = float(p_cnt_q)
         cand_tiles_set[tid] = True
         cand_gpu_sum[r_own] += pred_gpu_ms[tid]
         cand_rx_sum[r_own] += rem_rx_ms[tid]
@@ -931,7 +933,7 @@ def benchmark_distributed_view(
     fraction = offload_frac if enable_offload else 0.0
     trial_audit = []
     times_ms = []
-    fe_ms_list, pb_comm_ms_list, rast_ms_list, merge_ms_list = [], [], [], []
+    fe_ms_list, pb_ms_list, comm_ms_list, pb_comm_ms_list, rast_ms_list, sync_wait_ms_list, merge_ms_list = [], [], [], [], [], [], []
     bytes_mb_last = 0.0
     payload_mb_last = 0.0
     n_migrated_last = 0
@@ -1075,6 +1077,7 @@ def benchmark_distributed_view(
         far_work = None
         t_pb_comm_acc = 0.0
         t_rast_acc = 0.0
+        pb_events: list[tuple[int, torch.cuda.Event, torch.cuda.Event]] = []
         rast_events: list[tuple[int, torch.cuda.Event, torch.cuda.Event]] = []
 
         for w in range(W_stages):
@@ -1193,6 +1196,9 @@ def benchmark_distributed_view(
                     p_tmax = torch.empty(n_p, dtype=torch.float32, device=dev)
                     p_tmean = torch.empty(n_p, dtype=torch.float32, device=dev)
                     p_cyc = torch.empty(n_p, dtype=torch.int64, device=dev)
+                    ev_ps = torch.cuda.Event(enable_timing=True)
+                    ev_pe = torch.cuda.Event(enable_timing=True)
+                    ev_ps.record(stream_pb)
                     if rc_dict is not None:
                         ext.launch_preblend_patches_retinags(
                             H, W, tw, p_tids, p_shs, p_offs, p_sids,
@@ -1208,6 +1214,8 @@ def benchmark_distributed_view(
                             p_rgba, p_tmax, p_tmean, p_cyc,
                         )
                         p_tx_mask = (tile_owner_cur[p_tids.long()] != rank)
+                    ev_pe.record(stream_pb)
+                    pb_events.append((w, ev_ps, ev_pe))
                 else:
                     p_tids = torch.empty(0, dtype=torch.int32, device=dev)
                     p_deps = torch.empty(0, dtype=torch.float32, device=dev)
@@ -1319,14 +1327,15 @@ def benchmark_distributed_view(
 
                 t_tmax = torch.empty(ntiles, dtype=torch.float32, device=dev)
                 t_cyc = torch.empty(ntiles, dtype=torch.int64, device=dev)
+                own_cur_mask = (tile_owner_cur == rank)
+                own_mask_u8 = own_cur_mask.to(torch.uint8).contiguous()
                 ext.launch_unified_hybrid_compositor(
                     H, W, th_n, tw, 1 if w == 0 else 0,
                     toff, st_toks, u_m2d, u_con, u_col, u_opac,
-                    all_prgba, state_rgba, out_rgb, t_tmax, t_cyc,
+                    all_prgba, state_rgba, out_rgb, t_tmax, t_cyc, own_mask_u8,
                 )
                 ev_re.record(stream_rast)
                 rast_events.append((w, ev_rs, ev_re))
-                own_cur_mask = (tile_owner_cur == rank)
                 tile_cyc_accum += torch.where(own_cur_mask, t_cyc.float(), torch.zeros_like(tile_cyc_accum))
                 if w >= far_start_stage:
                     far_cyc_accum += torch.where(own_cur_mask, t_cyc.float(), torch.zeros_like(far_cyc_accum))
@@ -1377,29 +1386,43 @@ def benchmark_distributed_view(
             local_ctrl = max(0.0, sync_wait_ms_acc + return_merge_ms)
             rem_ms = max(0.0, local_ms - local_fe - local_ctrl)
             if async_pipeline and W_stages > 1:
-                # Exposed backend GPU time (unpack, dedup, sort, compositor) on critical path: Stages 0 and W-1
+                # Exposed GPU events on critical path: Stages 0 and W-1
                 exposed_be_ms = sum(
                     float(es.elapsed_time(ee))
                     for sw, es, ee in rast_events
                     if sw == 0 or sw == W_stages - 1
                 )
+                exposed_pb_ms = sum(
+                    float(es.elapsed_time(ee))
+                    for sw, es, ee in pb_events
+                    if sw == 0 or sw == W_stages - 1
+                )
             else:
-                # Unified GPU-event backend time (unpack, dedup, sort, compositor) across all stages
+                # Unified GPU-event timing across all stages for non-pipelined baselines
                 exposed_be_ms = sum(float(es.elapsed_time(ee)) for _, es, ee in rast_events)
+                exposed_pb_ms = sum(float(es.elapsed_time(ee)) for _, es, ee in pb_events)
             local_be = min(rem_ms, max(0.0, exposed_be_ms))
-            local_pb_comm = max(0.0, rem_ms - local_be)
-            timing = torch.tensor([local_ms, local_fe, local_pb_comm, local_be, local_ctrl,
+            local_pb = min(max(0.0, rem_ms - local_be), max(0.0, exposed_pb_ms))
+            local_comm = max(0.0, rem_ms - local_be - local_pb)
+            timing = torch.tensor([local_ms, local_fe, local_pb, local_comm, local_be, local_ctrl,
                                    sync_wait_ms_acc, *interval_waits], dtype=torch.float64)
             all_timings = [torch.empty_like(timing) for _ in range(N)]
             dist.all_gather(all_timings, timing)
             rank_ms = [float(t[0]) for t in all_timings]
             slowest = int(np.argmax(rank_ms))
             critical = all_timings[slowest].tolist()
+            mean_be = float(np.mean([float(t[4]) for t in all_timings]))
+            be_skew = max(0.0, critical[4] - mean_be)
+            be_mean_seg = max(0.0, critical[4] - be_skew)
+            sync_wait_seg = critical[5] + be_skew
             times_ms.append(critical[0])
             fe_ms_list.append(critical[1])
-            pb_comm_ms_list.append(critical[2])
-            rast_ms_list.append(critical[3])
-            merge_ms_list.append(critical[4])
+            pb_ms_list.append(critical[2])
+            comm_ms_list.append(critical[3])
+            pb_comm_ms_list.append(critical[2] + critical[3])
+            rast_ms_list.append(be_mean_seg)
+            sync_wait_ms_list.append(sync_wait_seg)
+            merge_ms_list.append(critical[5])
 
             # Each active variable-sized exchange sends one int64 length per peer:
             # hybrid modes run 2 interval + 2 data exchanges/stage; pure splat_only/patch_only run 1 data exchange/stage.
@@ -1416,7 +1439,7 @@ def benchmark_distributed_view(
             dead_pct_last = float(dead_pct)
             trial_audit.append(dict(
                 rank_ms=rank_ms, slowest_rank=slowest, frame_ms=critical[0],
-                route_apply_ms=critical[5], interval_exchange_ms=critical[6:],
+                route_apply_ms=critical[6], interval_exchange_ms=critical[7:],
                 predicted_patch_groups=predicted, candidate_tiles=n_advertised,
                 n_migrated=n_migrated, migrated_core_patches=actual,
                 forecast_bytes=forecasts, interval_bytes=intervals, return_bytes=returned,
@@ -1483,8 +1506,11 @@ def benchmark_distributed_view(
         "trial_ms": times_ms,
         "p95_ms": float(np.percentile(times_ms, 95)),
         "fe_ms": float(np.median(fe_ms_list)),
+        "pb_ms": float(np.median(pb_ms_list)),
+        "comm_ms": float(np.median(comm_ms_list)),
         "pb_comm_ms": float(np.median(pb_comm_ms_list)),
         "be_ms": float(np.median(rast_ms_list)),
+        "sync_wait_ms": float(np.median(sync_wait_ms_list)),
         "merge_ms": float(np.median(merge_ms_list)),
         "sync_payload_bytes": int(sync_payload_bytes_last),
         "total_bytes_mb": bytes_mb_last,
@@ -1852,10 +1878,11 @@ def benchmark_concurrent_batch(
 
             t_tmax = torch.empty(ntiles, dtype=torch.float32, device=dev)
             t_cyc = torch.empty(ntiles, dtype=torch.int64, device=dev)
+            own_mask_u8 = (tile_owner_cur == rank).to(torch.uint8).contiguous()
             ext.launch_unified_hybrid_compositor(
                 H, W, th_n, tw, 1 if st["w"] == 0 else 0,
                 toff, st_toks, u_m2d, u_con, u_col, u_opac,
-                all_prgba, req["state_rgba"], req["out_rgb"], t_tmax, t_cyc,
+                all_prgba, req["state_rgba"], req["out_rgb"], t_tmax, t_cyc, own_mask_u8,
             )
             req["tile_cyc_accum"] += torch.where(tile_owner_cur == rank, t_cyc.float(), torch.zeros_like(req["tile_cyc_accum"]))
         if st["w"] == 0 or st["w"] == W_stages - 1:
