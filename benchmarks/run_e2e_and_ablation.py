@@ -8,11 +8,13 @@ Launches via `torchrun` across N Ethernet-connected GPUs (e.g., 16-node Jetson A
            benchmarks/run_e2e_and_ablation.py --data_root $FLOWGS_DATA_ROOT
 
 Evaluates all 6 scenes (all 138 official test views) across:
-  - Baselines: Single-Orin FP32, Grendel-GS (Hist-2D & Oracle Count-2D), RetinaGS (boundary dup +
-    per-ray AABB spatial indicator), Fine-Grained LPT
-  - Decoupled 5-step ablation: Base -> +Interl. -> +Hybrid -> +Pipe -> +Skip -> FlowGS (Full)
+  - Baselines: Single-Orin FP32, Grendel-GS (Hist-2D & current-view Count-2D), RetinaGS (boundary
+    replication + per-ray AABB spatial indicator), Fine-Grained LPT
+  - Clean 4-step self-ablation: Base (interleaved KD-Tree pure splat) -> +Hybrid -> +Pipe -> FlowGS
+  - Controlled ablations: W=4 synchronous (m1_pipe_sync), Skip-only (m2_skip), transmittance-off
+    beta=1.0 (m2_beta1), and Splat-Agnostic (m2_agnostic)
   - Audits: FP32-vs-FP16 patch precision, helper (0,1) offload continuation vs. local continuation,
-    and Splat-Agnostic vs. Patch-First offloading.
+    and Eq. (3) over-selection accounting.
 """
 from __future__ import annotations
 

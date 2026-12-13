@@ -169,11 +169,10 @@ def main():
         with open(CSV_DIR / "fig9b_lower_bound.csv", "w", newline="") as f:
             csv.writer(f).writerows(rows_9b_lb)
 
-    # 4) Fig. 10 (Paper Fig. 11): Progressive Ablation normalized to Base (grendel_hist),
-    #    plus companion Count-2D-normalized decoupled ablation CSVs for direct comparison.
+    # 4) Fig. 10 (Paper Fig. 11): Clean 4-step self-ablation normalized to Spatial Base (b0_interleave),
+    #    plus controlled W=4 sync (m1_pipe_sync) and transmittance-off (m2_beta1) summary CSVs.
     ab_paper = [
-        ("grendel_hist", "Base"),
-        ("b0_interleave", "+Interl."),
+        ("b0_interleave", "Base"),
         ("m1_amort", "+Hybrid"),
         ("m1_pipe", "+Pipe"),
         ("flowgs", "FlowGS"),
@@ -186,8 +185,8 @@ def main():
         vs = data["scenes"][s_key]["views"]
         if not vs or not all(mk in vs[0] for mk, _ in ab_paper):
             continue
-        base_p95 = float(np.percentile([_lat_ms(v, "grendel_hist") for v in vs], 95))
-        base_mb = float(np.mean([_bytes_mb(v, "grendel_hist") for v in vs]))
+        base_p95 = float(np.percentile([_lat_ms(v, "b0_interleave") for v in vs], 95))
+        base_mb = float(np.mean([_bytes_mb(v, "b0_interleave") for v in vs]))
         for mk, disp in ab_paper:
             p95 = float(np.percentile([_lat_ms(v, mk) for v in vs], 95))
             mb = float(np.mean([_bytes_mb(v, mk) for v in vs]))
@@ -198,36 +197,41 @@ def main():
     with open(CSV_DIR / "fig10_ablation_traffic.csv", "w", newline="") as f:
         csv.writer(f).writerows(rows_10_tr)
 
-    ab_count2d = [
+    ab_ctrl = [
         ("grendel", "Count-2D"),
-        ("b0_interleave", "+Interl."),
-        ("b0_hybrid2d", "+Hybrid partition"),
+        ("b0_interleave", "Base"),
+        ("b0_hybrid2d", "+Hybrid2D"),
         ("m1_amort", "+Hybrid"),
+        ("m1_pipe_sync", "+Pipe-Sync"),
         ("m1_pipe", "+Pipe"),
         ("m2_skip", "+Skip"),
+        ("m2_beta1", "+Beta1.0"),
         ("m2_agnostic", "Agnostic"),
         ("flowgs", "FlowGS"),
     ]
-    rows_c2d_sp = [["group", "label", "P95 Speedup"]]
-    rows_c2d_tr = [["group", "label", "Norm. Traffic"]]
+    rows_ctrl = [["scene", "config", "med_ms", "p95_ms", "traffic_mb", "pred_r2"]]
     for s_key, s_disp in SCENES:
         if s_key not in data["scenes"]:
             continue
         vs = data["scenes"][s_key]["views"]
-        if not vs or not all(mk in vs[0] for mk, _ in ab_count2d):
+        if not vs:
             continue
-        base_p95 = float(np.percentile([_lat_ms(v, "grendel") for v in vs], 95))
-        base_mb = float(np.mean([_bytes_mb(v, "grendel") for v in vs]))
-        for mk, disp in ab_count2d:
-            p95 = float(np.percentile([_lat_ms(v, mk) for v in vs], 95))
-            mb = float(np.mean([_bytes_mb(v, mk) for v in vs]))
-            rows_c2d_sp.append([s_disp, disp, f"{base_p95 / max(1e-6, p95):.3f}"])
-            rows_c2d_tr.append([s_disp, disp, f"{mb / max(1e-6, base_mb):.3f}"])
-    if len(rows_c2d_sp) > 1:
-        with open(CSV_DIR / "fig10_ablation_vs_count2d_speedup.csv", "w", newline="") as f:
-            csv.writer(f).writerows(rows_c2d_sp)
-        with open(CSV_DIR / "fig10_ablation_vs_count2d_traffic.csv", "w", newline="") as f:
-            csv.writer(f).writerows(rows_c2d_tr)
+        for mk, disp in ab_ctrl:
+            if mk not in vs[0]:
+                continue
+            ms_vals = [_lat_ms(v, mk) for v in vs]
+            mb_vals = [_bytes_mb(v, mk) for v in vs]
+            r2_vals = [float(_mrec(v, mk).get("pred_r2", 0.0)) for v in vs if float(_mrec(v, mk).get("pred_r2", 0.0)) > 0.0]
+            rows_ctrl.append([
+                s_disp, disp,
+                f"{float(np.median(ms_vals)):.3f}",
+                f"{float(np.percentile(ms_vals, 95)):.3f}",
+                f"{float(np.mean(mb_vals)):.3f}",
+                f"{float(np.mean(r2_vals)):.4f}" if r2_vals else "",
+            ])
+    if len(rows_ctrl) > 1:
+        with open(CSV_DIR / "ablation_controlled.csv", "w", newline="") as f:
+            csv.writer(f).writerows(rows_ctrl)
 
     # 5) Fig. 11 (Paper Fig. 12): Single-Stage Hybrid Selection (Raw-Count vs. Amortized) & Worst-View Fallback
     def _fb_pct(v: dict, m_key: str) -> float:
@@ -243,15 +247,15 @@ def main():
         if s_key not in data["scenes"]:
             continue
         vs = data["scenes"][s_key]["views"]
-        if not vs or not all(mk in vs[0] for mk in ("grendel_hist", "m1_raw", "m1_amort")):
+        if not vs or not all(mk in vs[0] for mk in ("grendel", "m1_raw", "m1_amort")):
             continue
-        for mk, disp in [("grendel_hist", "Grendel-GS"), ("m1_raw", "Raw-Count"), ("m1_amort", "Amortized")]:
+        for mk, disp in [("grendel", "Count-2D"), ("m1_raw", "Raw-Count"), ("m1_amort", "Amortized")]:
             rows_11a_tr.append([s_disp, disp, f"{float(np.mean([_bytes_mb(v, mk) for v in vs])):.2f}"])
         fb_list = [_fb_pct(v, "m1_amort") for v in vs]
         rows_11a_fb.append([s_disp, "Fallback (%)", f"{float(np.mean(fb_list)):.2f}"])
         w_idx = int(np.argmax(fb_list))
         wv = vs[w_idx]
-        for mk, disp in [("grendel_hist", "Grendel-GS"), ("m1_raw", "Raw-Count"), ("m1_amort", "Amortized")]:
+        for mk, disp in [("grendel", "Count-2D"), ("m1_raw", "Raw-Count"), ("m1_amort", "Amortized")]:
             rows_11b_tr.append([s_disp, disp, f"{_bytes_mb(wv, mk):.2f}"])
         rows_11b_fb.append([s_disp, "Peak Fallback (%)", f"{fb_list[w_idx]:.2f}"])
     if len(rows_11a_tr) > 1:

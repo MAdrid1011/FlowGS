@@ -2202,21 +2202,23 @@ def main():
                     row["flowgs"][key] = row["flowgs_fp32_patch"][key]
                 row["flowgs"]["overselection_audited"] = True
             if args.ablation:
-                for ab_name, ab_mode, ab_W, ab_ap, ab_sk, ab_of, ab_pf in [
-                    ("b0_interleave", "splat_only", 1,      False, False, False, True),
-                    ("b0_hybrid2d",   "splat_only", 1,      False, False, False, True),
-                    ("m1_raw",        "raw_count",  1,      False, False, False, True),
-                    ("m1_amort",      "amortized",  1,      False, False, False, True),
-                    ("m1_pipe",       "amortized",  args.W, True,  False, False, True),
-                    ("m2_skip",       "amortized",  args.W, True,  True,  False, True),
-                    ("m2_agnostic",   "amortized",  args.W, True,  True,  True,  False),
+                for ab_name, ab_mode, ab_W, ab_ap, ab_sk, ab_of, ab_pf, ab_beta in [
+                    ("b0_interleave", "splat_only", 1,      False, False, False, True,  args.beta),
+                    ("b0_hybrid2d",   "splat_only", 1,      False, False, False, True,  args.beta),
+                    ("m1_raw",        "raw_count",  1,      False, False, False, True,  args.beta),
+                    ("m1_amort",      "amortized",  1,      False, False, False, True,  args.beta),
+                    ("m1_pipe_sync",  "amortized",  args.W, False, False, False, True,  args.beta),
+                    ("m1_pipe",       "amortized",  args.W, True,  False, False, True,  args.beta),
+                    ("m2_skip",       "amortized",  args.W, True,  True,  False, True,  args.beta),
+                    ("m2_beta1",      "amortized",  args.W, True,  True,  True,  True,  1.0),
+                    ("m2_agnostic",   "amortized",  args.W, True,  True,  True,  False, args.beta),
                 ]:
                     row[ab_name], _, _ = benchmark_distributed_view(
                         ext, rank, N, args.M,
                         fm, fq, fs, fo, fsh,
                         sh_deg, f_lsh, f_s2n, f_tree, cam, target_w,
                         ab_mode, ab_W, async_pipeline=ab_ap, enable_skip=ab_sk, enable_offload=ab_of,
-                        patch_first=ab_pf, offload_frac=args.offload_frac, beta=args.beta, gamma=args.gamma,
+                        patch_first=ab_pf, offload_frac=args.offload_frac, beta=ab_beta, gamma=args.gamma,
                         trials=args.trials, partition_policy="count2d" if ab_name == "b0_interleave" else "hybrid2d",
                         gt_img=gt_img, ref_img=ref_img, bw_gbps=args.bw_gbps,
                     )
