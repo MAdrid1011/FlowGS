@@ -36,6 +36,7 @@ def select_hybrid_representation(
         empty_l = torch.empty(0, dtype=torch.long, device=dev)
         return {
             "isect_in_core_patch": empty_b,
+            "isect_is_fallback": empty_b,
             "patch_group_ids": empty_l,
             "is_remote": empty_b,
             "fallback_isect_count": 0,
@@ -73,6 +74,7 @@ def select_hybrid_representation(
     if mode == "splat_only":
         return {
             "isect_in_core_patch": torch.zeros(n_isect, dtype=torch.bool, device=dev),
+            "isect_is_fallback": torch.zeros(n_isect, dtype=torch.bool, device=dev),
             "patch_group_ids": inv_pt,
             "is_remote": is_remote,
             "fallback_isect_count": 0,
@@ -128,8 +130,10 @@ def select_hybrid_representation(
         patch_group_ids = inv_pt
 
     fallback_cnt = cand_cnt - int(isect_in_core_patch.sum().item())
+    isect_is_fallback = isect_is_cand & (~isect_in_core_patch)
     return {
         "isect_in_core_patch": isect_in_core_patch,
+        "isect_is_fallback": isect_is_fallback,
         "patch_group_ids": patch_group_ids,
         "is_remote": is_remote,
         "fallback_isect_count": fallback_cnt,
