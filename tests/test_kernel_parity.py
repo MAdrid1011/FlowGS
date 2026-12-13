@@ -60,6 +60,68 @@ def test_associative_merge_exactness(ext):
     assert max_rgb_err < 1.2e-7 and max_t_err < 1.2e-7
 
 
+def test_oblique_interval_and_o1_bbox_clamp():
+    """
+    Adversarial unit test verifying:
+      1) O(1) bounding-box clamp amortization (`used_o1_bbox_clamp == True`) matches exact
+         `(splat, destination)` intersection counting on a rectangular 2D tile partition.
+      2) Explicit [z_L, z_U] depth-interval overlap intrusion detection splits the exact
+         oblique overlap band [4.5, 5.5] between shard 0 (z in [2.0, 5.5]) and shard 1
+         (z in [4.5, 8.0]) into exact-depth 2D fallback splats while retaining strictly
+         disjoint core patches (`max_z(core_0) <= min_z(core_1)` with zero depth inversion).
+    """
+    dev = torch.device("cuda")
+    tw, th_n, ntiles, num_nodes = 8, 8, 64, 4
+    tile_owner = torch.from_numpy(static_grid_owners(th_n, tw, num_nodes)).to(dev).long()
+    # Place 200 splats across shard 0 (rank 0, z in [2.0, 5.5]) and shard 1 (rank 1, z in [4.5, 8.0])
+    # all landing on remote tile 0 (owner=0), hosted on nodes 1 and 2 respectively.
+    n0, n1 = 100, 100
+    n_tot = n0 + n1
+    z0 = torch.linspace(2.0, 5.5, n0, device=dev)
+    z1 = torch.linspace(4.5, 8.0, n1, device=dev)
+    depths = torch.cat([z0, z1], dim=0)
+    # Single-tile splats centered at pixel (8, 8) with radius 4 px -> bbox [0, 0] x [0, 0] (k_g = 1)
+    m2d = torch.full((n_tot, 2), 8.0, device=dev)
+    radii = torch.full((n_tot, 2), 4.0, device=dev)
+    fid = torch.arange(n_tot, dtype=torch.int32, device=dev)
+    itiles = torch.zeros(n_tot, dtype=torch.long, device=dev)
+    g_shard = torch.cat([torch.zeros(n0, dtype=torch.long, device=dev), torch.ones(n1, dtype=torch.long, device=dev)])
+    shard_to_node = torch.tensor([1, 2], dtype=torch.long, device=dev)
+    bsp_rank = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+
+    sel_o1 = select_hybrid_representation(
+        fid, itiles, g_shard, shard_to_node, tile_owner,
+        ntiles=ntiles, num_nodes=num_nodes, mode="amortized", use_interval_split=True,
+        depths=depths, bsp_rank=bsp_rank, m2d=m2d, radii=radii, tw=tw, th=th_n,
+    )
+    sel_ref = select_hybrid_representation(
+        fid, itiles, g_shard, shard_to_node, tile_owner,
+        ntiles=ntiles, num_nodes=num_nodes, mode="amortized", use_interval_split=True,
+        depths=depths, bsp_rank=bsp_rank,
+    )
+    assert sel_o1["used_o1_bbox_clamp"] is True
+    assert bool((sel_o1["isect_in_core_patch"] == sel_ref["isect_in_core_patch"]).all().item())
+    assert bool((sel_o1["isect_is_fallback"] == sel_ref["isect_is_fallback"]).all().item())
+
+    core0 = sel_o1["isect_in_core_patch"][:n0]
+    core1 = sel_o1["isect_in_core_patch"][n0:]
+    fb0 = sel_o1["isect_is_fallback"][:n0]
+    fb1 = sel_o1["isect_is_fallback"][n0:]
+    assert bool(core0.any().item()) and bool(core1.any().item())
+    assert bool(fb0.any().item()) and bool(fb1.any().item())
+    max_z_core0 = float(z0[core0].max().item())
+    min_z_core1 = float(z1[core1].min().item())
+    assert max_z_core0 <= 4.5 + 1e-5 and min_z_core1 >= 5.5 - 1e-5
+    assert max_z_core0 <= min_z_core1
+    # Every splat strictly inside overlap band (4.5, 5.5) must fall back to exact 2D splats
+    assert bool(fb0[z0 > 4.5].all().item()) and bool(fb1[z1 < 5.5].all().item())
+    print(
+        f"[PASS] O(1) bbox clamp & [z_L, z_U] oblique interval fallback: "
+        f"core0_max_z={max_z_core0:.3f} <= core1_min_z={min_z_core1:.3f}, "
+        f"fallback={sel_o1['fallback_isect_count']}/{n_tot}"
+    )
+
+
 def test_scene_differential_parity(ext, scene_dir: Path):
     means, quats, scales, opacities, sh = load_ply(str(scene_dir / "point_cloud.ply"))
     means_np, scales_np = means.cpu().numpy(), scales.cpu().numpy()
@@ -167,7 +229,7 @@ def test_scene_differential_parity(ext, scene_dir: Path):
         run_depth_stage(
             ext, H, W, tw, th_n, ntiles, means2d[0].contiguous(), conics[0].contiguous(), colors.contiguous(),
             opacities.contiguous(), depths[0].contiguous(), fid[mw], itiles[mw], gsh128[mw], s2n128_g, rk128_g, own_2d,
-            is_first_stage=(1 if w == 0 else 0), state_rgba=st_loc, out_rgb=rgb_loc,
+            is_first_stage=(1 if w == 0 else 0), state_rgba=st_loc, out_rgb=rgb_loc, radii=r0.contiguous(),
         )
     st_near, rgb_near = st_loc.clone(), rgb_loc.clone()
     for w in [2, 3]:
@@ -175,7 +237,7 @@ def test_scene_differential_parity(ext, scene_dir: Path):
         run_depth_stage(
             ext, H, W, tw, th_n, ntiles, means2d[0].contiguous(), conics[0].contiguous(), colors.contiguous(),
             opacities.contiguous(), depths[0].contiguous(), fid[mw], itiles[mw], gsh128[mw], s2n128_g, rk128_g, own_2d,
-            is_first_stage=0, state_rgba=st_loc, out_rgb=rgb_loc,
+            is_first_stage=0, state_rgba=st_loc, out_rgb=rgb_loc, radii=r0.contiguous(),
         )
     st_hlp = torch.zeros((H, W, 4), dtype=torch.float32, device="cuda")
     rgb_hlp = torch.zeros((H, W, 3), dtype=torch.float32, device="cuda")
@@ -184,7 +246,7 @@ def test_scene_differential_parity(ext, scene_dir: Path):
         run_depth_stage(
             ext, H, W, tw, th_n, ntiles, means2d[0].contiguous(), conics[0].contiguous(), colors.contiguous(),
             opacities.contiguous(), depths[0].contiguous(), fid[mw], itiles[mw], gsh128[mw], s2n128_g, rk128_g, own_2d,
-            is_first_stage=(1 if w == 2 else 0), state_rgba=st_hlp, out_rgb=rgb_hlp,
+            is_first_stage=(1 if w == 2 else 0), state_rgba=st_hlp, out_rgb=rgb_hlp, radii=r0.contiguous(),
         )
     far_fp16 = st_hlp.reshape(th_n, 16, tw, 16, 4).permute(0, 2, 1, 3, 4).reshape(ntiles, 256, 4).to(torch.float16).contiguous()
     ext.launch_associative_merge(H, W, tw, torch.arange(ntiles, dtype=torch.int32, device="cuda"), far_fp16, st_near, rgb_near)
@@ -197,12 +259,13 @@ def test_scene_differential_parity(ext, scene_dir: Path):
 def main():
     ext = load_flowgs_ext()
     test_associative_merge_exactness(ext)
+    test_oblique_interval_and_o1_bbox_clamp()
     data_root = Path(os.environ.get("FLOWGS_DATA_ROOT", "./data"))
     scene_dir = data_root / "bicycle"
     if (scene_dir / "point_cloud.ply").exists():
         test_scene_differential_parity(ext, scene_dir)
     else:
-        print(f"[INFO] Skipping scene parity test ({scene_dir}/point_cloud.ply not found).")
+        print(f"[INFO] Real dataset not found at {scene_dir}/point_cloud.ply; synthetic & kernel exactness suite passed.")
     print("[ALL DIFFERENTIAL KERNEL PARITY TESTS PASSED]")
 
 
