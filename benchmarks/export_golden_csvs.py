@@ -169,8 +169,36 @@ def main():
         with open(CSV_DIR / "fig9b_lower_bound.csv", "w", newline="") as f:
             csv.writer(f).writerows(rows_9b_lb)
 
-    # 4) Fig. 10: Progressive Ablation (P95 Speedup + Norm. Traffic)
-    ab_methods = [
+    # 4) Fig. 10 (Paper Fig. 11): Progressive Ablation normalized to Base (grendel_hist),
+    #    plus companion Count-2D-normalized decoupled ablation CSVs for direct comparison.
+    ab_paper = [
+        ("grendel_hist", "Base"),
+        ("b0_interleave", "+Interl."),
+        ("m1_amort", "+Hybrid"),
+        ("m1_pipe", "+Pipe"),
+        ("flowgs", "FlowGS"),
+    ]
+    rows_10_sp = [["group", "label", "P95 Speedup"]]
+    rows_10_tr = [["group", "label", "Norm. Traffic"]]
+    for s_key, s_disp in SCENES:
+        if s_key not in data["scenes"]:
+            continue
+        vs = data["scenes"][s_key]["views"]
+        if not vs or not all(mk in vs[0] for mk, _ in ab_paper):
+            continue
+        base_p95 = float(np.percentile([_lat_ms(v, "grendel_hist") for v in vs], 95))
+        base_mb = float(np.mean([_bytes_mb(v, "grendel_hist") for v in vs]))
+        for mk, disp in ab_paper:
+            p95 = float(np.percentile([_lat_ms(v, mk) for v in vs], 95))
+            mb = float(np.mean([_bytes_mb(v, mk) for v in vs]))
+            rows_10_sp.append([s_disp, disp, f"{base_p95 / max(1e-6, p95):.3f}"])
+            rows_10_tr.append([s_disp, disp, f"{mb / max(1e-6, base_mb):.3f}"])
+    with open(CSV_DIR / "fig10_ablation_speedup.csv", "w", newline="") as f:
+        csv.writer(f).writerows(rows_10_sp)
+    with open(CSV_DIR / "fig10_ablation_traffic.csv", "w", newline="") as f:
+        csv.writer(f).writerows(rows_10_tr)
+
+    ab_count2d = [
         ("grendel", "Count-2D"),
         ("b0_interleave", "+Interl."),
         ("b0_hybrid2d", "+Hybrid partition"),
@@ -180,25 +208,26 @@ def main():
         ("m2_agnostic", "Agnostic"),
         ("flowgs", "FlowGS"),
     ]
-    rows_10_sp = [["group", "label", "P95 Speedup"]]
-    rows_10_tr = [["group", "label", "Norm. Traffic"]]
+    rows_c2d_sp = [["group", "label", "P95 Speedup"]]
+    rows_c2d_tr = [["group", "label", "Norm. Traffic"]]
     for s_key, s_disp in SCENES:
         if s_key not in data["scenes"]:
             continue
         vs = data["scenes"][s_key]["views"]
-        if not vs or not all(mk in vs[0] for mk, _ in ab_methods):
+        if not vs or not all(mk in vs[0] for mk, _ in ab_count2d):
             continue
         base_p95 = float(np.percentile([_lat_ms(v, "grendel") for v in vs], 95))
         base_mb = float(np.mean([_bytes_mb(v, "grendel") for v in vs]))
-        for mk, disp in ab_methods:
+        for mk, disp in ab_count2d:
             p95 = float(np.percentile([_lat_ms(v, mk) for v in vs], 95))
             mb = float(np.mean([_bytes_mb(v, mk) for v in vs]))
-            rows_10_sp.append([s_disp, disp, f"{base_p95 / max(1e-6, p95):.3f}"])
-            rows_10_tr.append([s_disp, disp, f"{mb / max(1e-6, base_mb):.3f}"])
-    with open(CSV_DIR / "fig10_ablation_speedup.csv", "w", newline="") as f:
-        csv.writer(f).writerows(rows_10_sp)
-    with open(CSV_DIR / "fig10_ablation_traffic.csv", "w", newline="") as f:
-        csv.writer(f).writerows(rows_10_tr)
+            rows_c2d_sp.append([s_disp, disp, f"{base_p95 / max(1e-6, p95):.3f}"])
+            rows_c2d_tr.append([s_disp, disp, f"{mb / max(1e-6, base_mb):.3f}"])
+    if len(rows_c2d_sp) > 1:
+        with open(CSV_DIR / "fig10_ablation_vs_count2d_speedup.csv", "w", newline="") as f:
+            csv.writer(f).writerows(rows_c2d_sp)
+        with open(CSV_DIR / "fig10_ablation_vs_count2d_traffic.csv", "w", newline="") as f:
+            csv.writer(f).writerows(rows_c2d_tr)
 
     # 5) Fig. 11 (Paper Fig. 12): Single-Stage Hybrid Selection (Raw-Count vs. Amortized) & Worst-View Fallback
     def _fb_pct(v: dict, m_key: str) -> float:

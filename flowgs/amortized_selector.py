@@ -260,6 +260,22 @@ def select_hybrid_representation(
     t_owner = tile_owner[itiles]
     is_remote = g_node != t_owner
 
+    # Pure-splat fast path (Grendel-GS, Count-2D, LPT): zero amortization, grouping, or lower-bound overhead
+    if mode == "splat_only":
+        return {
+            "isect_in_core_patch": torch.zeros(n_isect, dtype=torch.bool, device=dev),
+            "isect_is_fallback": torch.zeros(n_isect, dtype=torch.bool, device=dev),
+            "patch_group_ids": torch.empty(0, dtype=torch.long, device=dev),
+            "is_remote": is_remote,
+            "fallback_isect_count": 0,
+            "patch_cand_isect_count": 0,
+            "theoretical_min_mb": 0.0,
+            "used_o1_bbox_clamp": False,
+            "overselect_groups": 0,
+            "total_remote_groups": 0,
+            "overselect_excess_bytes": 0.0,
+        }
+
     # 1) O(1) bounding-box clamp amortization (Eq. 3) when rectangular tile bounds are available
     amort_unit, used_o1_bbox = _compute_amort_unit(
         fid, t_owner, tile_owner, num_nodes, m2d=m2d, radii=radii, tw=tw, th=th, node_tile_rects=node_tile_rects
@@ -282,21 +298,6 @@ def select_hybrid_representation(
     # Theoretical per-partial-tile minimum bytes (lower bound for Fig. 9(b))
     pt_rem_amort = amort_per_pt[pt_is_remote]
     theo_bytes = float(torch.minimum(pt_rem_amort * b_splat, torch.full_like(pt_rem_amort, b_patch)).sum().item())
-
-    if mode == "splat_only":
-        return {
-            "isect_in_core_patch": torch.zeros(n_isect, dtype=torch.bool, device=dev),
-            "isect_is_fallback": torch.zeros(n_isect, dtype=torch.bool, device=dev),
-            "patch_group_ids": inv_pt,
-            "is_remote": is_remote,
-            "fallback_isect_count": 0,
-            "patch_cand_isect_count": 0,
-            "theoretical_min_mb": theo_bytes / 1e6,
-            "used_o1_bbox_clamp": used_o1_bbox,
-            "overselect_groups": 0,
-            "total_remote_groups": 0,
-            "overselect_excess_bytes": 0.0,
-        }
 
     if mode == "patch_only":
         pt_is_patch = torch.ones_like(pt_is_remote) if patch_include_local else pt_is_remote

@@ -1149,20 +1149,24 @@ def benchmark_distributed_view(
 
             # (1) Launch non-blocking Stage-w splat stream S_w on `stream_comm` FIRST so Ethernet
             #     transfer overlaps with GPU pre-blending of P_w on `stream_pb`!
-            s_send_bufs, s_wire_b = pack_splat_stream_pinned(
-                N, rank, tw, fid_w, it_w, gsh_w, icp, tile_owner_cur[it_w] != rank, is_fb,
-                tile_owner_cur, pv["m2d"], pv["con"], pv["col"], local_opacities, pv["dep"],
-                stream_comm,
-            )
-            total_tx_bytes += s_wire_b
-            payload_tx_bytes += s_wire_b
+            #     Pure patch_only baselines (RetinaGS) skip splat packing and collective entirely.
             counts = None
-            if w == 0 and W_stages > 1 and enable_offload and replay_route is None:
-                counts = predict_far_counts(fid, itiles, g_sh, isect_stage, shard_to_node,
-                                            tile_owner_base, pv, N, far_start_stage, W_stages, mode)
-            s_work, s_recv_flat, s_lens, f_bytes = start_stage0_splats(s_send_bufs, counts, own_base_np, rank)
-            forecast_bytes += f_bytes
-            total_tx_bytes += f_bytes
+            if mode != "patch_only":
+                s_send_bufs, s_wire_b = pack_splat_stream_pinned(
+                    N, rank, tw, fid_w, it_w, gsh_w, icp, tile_owner_cur[it_w] != rank, is_fb,
+                    tile_owner_cur, pv["m2d"], pv["con"], pv["col"], local_opacities, pv["dep"],
+                    stream_comm,
+                )
+                total_tx_bytes += s_wire_b
+                payload_tx_bytes += s_wire_b
+                if w == 0 and W_stages > 1 and enable_offload and replay_route is None:
+                    counts = predict_far_counts(fid, itiles, g_sh, isect_stage, shard_to_node,
+                                                tile_owner_base, pv, N, far_start_stage, W_stages, mode)
+                s_work, s_recv_flat, s_lens, f_bytes = start_stage0_splats(s_send_bufs, counts, own_base_np, rank)
+                forecast_bytes += f_bytes
+                total_tx_bytes += f_bytes
+            else:
+                s_work, s_recv_flat, s_lens = None, torch.empty(0, dtype=torch.uint8), [0] * N
 
             # (2) Concurrently pre-blend Stage-w dense cores P_w on `stream_pb`
             stream_pb.wait_stream(torch.cuda.current_stream(dev))
@@ -1211,20 +1215,26 @@ def benchmark_distributed_view(
                     p_rgba = torch.empty((0, 256, 4), dtype=patch_dtype, device=dev)
                     p_tx_mask = torch.empty(0, dtype=torch.bool, device=dev)
 
-            # (3) Launch non-blocking Stage-w patch stream P_w while awaiting S_w
-            p_send_bufs, p_wire_b = pack_patch_stream_pinned(
-                N, rank, tile_owner_cur, p_tids, p_deps, p_shs, p_rgba, p_tx_mask, stream_pb,
-            )
-            total_tx_bytes += p_wire_b
-            # Application payload bytes exclude the 12 B per-patch header
-            p_elem_b = 4 if patch_dtype == torch.float32 else 2
-            p_rec_b = PATCH_HDR_BYTES + 256 * 4 * p_elem_b
-            payload_tx_bytes += (p_wire_b // p_rec_b) * (256 * 4 * p_elem_b) if p_wire_b > 0 else 0
-            p_work, p_recv_flat, _ = start_all_to_all_async(p_send_bufs, N)
+            # (3) Launch non-blocking Stage-w patch stream P_w while awaiting S_w.
+            #     Pure splat_only baselines (Grendel-GS, Count-2D, LPT) skip patch packing & collective entirely.
+            if mode != "splat_only":
+                p_send_bufs, p_wire_b = pack_patch_stream_pinned(
+                    N, rank, tile_owner_cur, p_tids, p_deps, p_shs, p_rgba, p_tx_mask, stream_pb,
+                )
+                total_tx_bytes += p_wire_b
+                # Application payload bytes exclude the 12 B per-patch header
+                p_elem_b = 4 if patch_dtype == torch.float32 else 2
+                p_rec_b = PATCH_HDR_BYTES + 256 * 4 * p_elem_b
+                payload_tx_bytes += (p_wire_b // p_rec_b) * (256 * 4 * p_elem_b) if p_wire_b > 0 else 0
+                p_work, p_recv_flat, _ = start_all_to_all_async(p_send_bufs, N)
+            else:
+                p_work, p_recv_flat = None, torch.empty(0, dtype=torch.uint8)
 
-            # Wait for S_w and P_w transfers and unpack onto GPU on `stream_rast`
-            s_work.wait()
-            p_work.wait()
+            # Wait for active S_w and P_w transfers and unpack onto GPU on `stream_rast`
+            if s_work is not None:
+                s_work.wait()
+            if p_work is not None:
+                p_work.wait()
             if counts is not None:
                 s_recv_flat, far_work = split_far_counts(s_recv_flat, s_lens, counts, own_base_np, rank)
                 n_predicted = int(far_work[1].sum())
@@ -1680,19 +1690,22 @@ def benchmark_concurrent_batch(
             core_idx = torch.where(icp)[0]
             remote = tile_owner_cur[it_w] != rank
 
-        s_send_bufs, _ = pack_splat_stream_pinned(
-            N, rank, tw, fid_w, it_w, gsh_w, icp, remote, is_fb,
-            tile_owner_cur, pv["m2d"], pv["con"], pv["col"], local_opacities, pv["dep"],
-            stream_tx,
-        )
         counts = None
-        if w == 0 and W_stages > 1 and enable_offload:
-            with torch.cuda.stream(stream_tx):
-                counts = predict_far_counts(
-                    req["fid"], req["itiles"], req["g_sh"], req["isect_stage"], shard_to_node,
-                    req["tile_owner_base"], pv, N, 2 if W_stages >= 3 else 1, W_stages, mode,
-                )
-        s_work, s_recv_flat, s_lens, _ = start_stage0_splats(s_send_bufs, counts, req["own_base_np"], rank)
+        if mode != "patch_only":
+            s_send_bufs, _ = pack_splat_stream_pinned(
+                N, rank, tw, fid_w, it_w, gsh_w, icp, remote, is_fb,
+                tile_owner_cur, pv["m2d"], pv["con"], pv["col"], local_opacities, pv["dep"],
+                stream_tx,
+            )
+            if w == 0 and W_stages > 1 and enable_offload:
+                with torch.cuda.stream(stream_tx):
+                    counts = predict_far_counts(
+                        req["fid"], req["itiles"], req["g_sh"], req["isect_stage"], shard_to_node,
+                        req["tile_owner_base"], pv, N, 2 if W_stages >= 3 else 1, W_stages, mode,
+                    )
+            s_work, s_recv_flat, s_lens, _ = start_stage0_splats(s_send_bufs, counts, req["own_base_np"], rank)
+        else:
+            s_work, s_recv_flat, s_lens = None, torch.empty(0, dtype=torch.uint8), [0] * N
 
         with torch.cuda.stream(stream_tx):
             if core_idx.numel() > 0:
@@ -1738,10 +1751,13 @@ def benchmark_concurrent_batch(
                 p_rgba = torch.empty((0, 256, 4), dtype=torch.float16, device=dev)
                 p_tx_mask = torch.empty(0, dtype=torch.bool, device=dev)
 
-        p_send_bufs, _ = pack_patch_stream_pinned(
-            N, rank, tile_owner_cur, p_tids, p_deps, p_shs, p_rgba, p_tx_mask, stream_tx,
-        )
-        p_work, p_recv_flat, _ = start_all_to_all_async(p_send_bufs, N)
+        if mode != "splat_only":
+            p_send_bufs, _ = pack_patch_stream_pinned(
+                N, rank, tile_owner_cur, p_tids, p_deps, p_shs, p_rgba, p_tx_mask, stream_tx,
+            )
+            p_work, p_recv_flat, _ = start_all_to_all_async(p_send_bufs, N)
+        else:
+            p_work, p_recv_flat = None, torch.empty(0, dtype=torch.uint8)
         return {
             "w": w, "fid_w": fid_w, "it_w": it_w, "icp": icp,
             "s_lens": s_lens, "counts": counts,
@@ -1751,8 +1767,10 @@ def benchmark_concurrent_batch(
         }
 
     def _consume_stage(req: dict, st: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
-        st["s_work"].wait()
-        st["p_work"].wait()
+        if st["s_work"] is not None:
+            st["s_work"].wait()
+        if st["p_work"] is not None:
+            st["p_work"].wait()
         if st["counts"] is not None:
             st["s_recv_flat"], req["far_work"] = split_far_counts(
                 st["s_recv_flat"], st["s_lens"], st["counts"], req["own_base_np"], rank,

@@ -180,5 +180,23 @@ class RuntimeTests(unittest.TestCase):
                 export_traces(d, Path(tmp))
 
 
+    def test_splat_only_fast_path(self):
+        import flowgs.amortized_selector as sel_mod
+        orig_amort = sel_mod._compute_amort_unit
+        def _fail(*args, **kwargs):
+            raise AssertionError("splat_only must bypass amortization and grouping")
+        sel_mod._compute_amort_unit = _fail
+        try:
+            out = sel_mod.select_hybrid_representation(
+                torch.arange(16), torch.arange(16) % 4, torch.zeros(16, dtype=torch.long),
+                torch.arange(2), torch.tensor([0, 0, 1, 1]), ntiles=4, num_nodes=2, mode="splat_only",
+            )
+            self.assertFalse(bool(out["isect_in_core_patch"].any()))
+            self.assertEqual(int(out["is_remote"].sum()), 8)
+            self.assertEqual(out["patch_group_ids"].numel(), 0)
+        finally:
+            sel_mod._compute_amort_unit = orig_amort
+
+
 if __name__ == "__main__":
     unittest.main()
