@@ -268,8 +268,9 @@ def main():
         with open(CSV_DIR / "fig11b_m1_worst_fallback.csv", "w", newline="") as f:
             csv.writer(f).writerows(rows_11b_fb)
 
-    # 6) Fig. 12 (Paper Fig. 13): Stage-0 Predictor R^2, Extra Offload Traffic & Tail CDF
-    rows_12a_r2 = [["group", "label", "R^2"]]
+    # 6) Fig. 12 (Paper Fig. 13): Stage-0 Predictor R^2 (beta=0.25 vs. beta=1.0), Extra Offload Traffic & Tail CDF
+    rows_12a_r2 = [["group", "label", "Pred. R^2"]]
+    rows_12a_r2_b1 = [["group", "label", "Pred. R^2"]]
     rows_12a_ov = [["group", "label", "Extra Traffic (%)"]]
     rows_12b_cdf = [["series", "Frame Latency (ms)"]]
     for s_key, s_disp in SCENES:
@@ -280,13 +281,17 @@ def main():
             continue
         r2_vals = [float(v["flowgs"].get("pred_r2", 0.0)) for v in vs if float(v["flowgs"].get("pred_r2", 0.0)) > 0.0]
         if r2_vals:
-            rows_12a_r2.append([s_disp, "Predictor R^2", f"{float(np.mean(r2_vals)):.3f}"])
+            rows_12a_r2.append([s_disp, "R^2 (beta=0.25)", f"{float(np.mean(r2_vals)):.3f}"])
+        if "m2_beta1" in vs[0]:
+            r2_b1 = [float(v["m2_beta1"].get("pred_r2", 0.0)) for v in vs if float(v["m2_beta1"].get("pred_r2", 0.0)) > 0.0]
+            if r2_b1:
+                rows_12a_r2_b1.append([s_disp, "R^2 (beta=1.0)", f"{float(np.mean(r2_b1)):.3f}"])
         base_sk = float(np.mean([_bytes_mb(v, "m2_skip") for v in vs]))
         ag_mb = float(np.mean([_bytes_mb(v, "m2_agnostic") for v in vs]))
         pf_mb = float(np.mean([_bytes_mb(v, "flowgs") for v in vs]))
         rows_12a_ov.append([s_disp, "Splat-Agnostic", f"{(ag_mb / max(1e-6, base_sk) - 1.0) * 100.0:.2f}"])
         rows_12a_ov.append([s_disp, "Patch-First", f"{(pf_mb / max(1e-6, base_sk) - 1.0) * 100.0:.2f}"])
-    for mk, disp in [("m2_skip", "No-Offload"), ("m2_agnostic", "Splat-Agnostic"), ("flowgs", "Patch-First")]:
+    for mk, disp in [("flowgs", "Patch-First"), ("m2_beta1", "beta=1.0"), ("m2_agnostic", "Splat-Agnostic"), ("m2_skip", "No-Offload")]:
         for s_key, _ in SCENES:
             if s_key not in data["scenes"]:
                 continue
@@ -298,6 +303,9 @@ def main():
     if len(rows_12a_r2) > 1:
         with open(CSV_DIR / "fig12a_m2_r2.csv", "w", newline="") as f:
             csv.writer(f).writerows(rows_12a_r2)
+    if len(rows_12a_r2_b1) > 1:
+        with open(CSV_DIR / "fig12a_m2_r2_beta1.csv", "w", newline="") as f:
+            csv.writer(f).writerows(rows_12a_r2_b1)
     if len(rows_12a_ov) > 1:
         with open(CSV_DIR / "fig12a_m2_overhead.csv", "w", newline="") as f:
             csv.writer(f).writerows(rows_12a_ov)
