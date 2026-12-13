@@ -99,6 +99,7 @@ def main():
         ("retinags", "RetinaGS"),
         ("lpt", "LPT"),
         ("grendel_hist", "Grendel-GS"),
+        ("grendel", "Count-2D"),
         ("flowgs", "FlowGS"),
     ]
     fps_by_m = {k: [] for k, _ in methods_8a}
@@ -130,7 +131,7 @@ def main():
         ["__xlim__", "0", "55"],
         ["__vline__", "16.67", "16.6 ms (60 FPS)", "right"],
     ]
-    for m_key, m_disp in [("flowgs", "FlowGS"), ("grendel_hist", "Grendel-GS"), ("lpt", "LPT"), ("retinags", "RetinaGS")]:
+    for m_key, m_disp in [("flowgs", "FlowGS"), ("grendel", "Count-2D"), ("grendel_hist", "Grendel-GS"), ("lpt", "LPT"), ("retinags", "RetinaGS")]:
         for s_key, _ in SCENES:
             if s_key not in data["scenes"]:
                 continue
@@ -172,11 +173,12 @@ def main():
         with open(CSV_DIR / "fig9b_lower_bound.csv", "w", newline="") as f:
             csv.writer(f).writerows(rows_9b_lb)
 
-    # 4) Fig. 10 (Paper Fig. 11): Clean 4-step self-ablation normalized to Spatial Base (b0_interleave),
-    #    plus controlled W=4 sync (m1_pipe_sync) and transmittance-off (m2_beta1) summary CSVs.
+    # 4) Fig. 10 (Paper Fig. 11): Clean 5-step self-ablation normalized to Spatial Base (b0_interleave),
+    #    explicitly including fixed-W=4 synchronous control (+Pipe-S) vs. async (+Pipe).
     ab_paper = [
         ("b0_interleave", "Base"),
         ("m1_amort", "+Hybrid"),
+        ("m1_pipe_sync", "+Pipe-S"),
         ("m1_pipe", "+Pipe"),
         ("flowgs", "FlowGS"),
     ]
