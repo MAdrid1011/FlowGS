@@ -39,7 +39,7 @@ def main() -> None:
             sources.append(json.loads(path.read_text()))
     if (not d.get("runtime_sha256") or any(x.get("schema") != "flowgs-distributed-v2"
             or x.get("runtime_sha256") != d["runtime_sha256"] for x in sources)):
-        raise ValueError("Refusing to combine legacy or mismatched runtime measurements")
+        raise ValueError("Refusing to combine mismatched runtime measurements")
     dg = gauss["scale_gauss"]
 
     # ── Fig. 13: Hardware & Interconnect Scalability (per-scene two-level x-axis) ─

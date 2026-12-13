@@ -75,7 +75,7 @@ def main():
     with torch.no_grad():
         for scene in args.scenes:
             sdir = data_root / scene
-            bm, bq, bs, bo, bsh = load_ply(str(sdir / "point_cloud.ply"))
+            bm, bq, bs, bo, bsh = load_ply(str(sdir / "point_cloud.ply"), device="cpu")
             sh_deg = int(round(math.sqrt(bsh.shape[1]))) - 1
             views_all = load_test_views(sdir, max_views=None)
             idxs = np.linspace(0, len(views_all) - 1, min(args.num_views, len(views_all)), dtype=int)
@@ -90,26 +90,30 @@ def main():
                 f_idx, f_lsh, f_s2n, f_tree = parts["flow"]
                 u_idx, u_lsh, u_s2n, _ = parts["unif"]
                 r_idx, r_lsh, r_s2n, r_tree, r_aabbs, r_off, r_sh = parts["retina"]
+                f_sel, u_sel, r_sel = f_idx.cpu(), u_idx.cpu(), r_idx.cpu()
+                fm, fq, fs, fo, fsh = m[f_sel].cuda().contiguous(), q[f_sel].cuda().contiguous(), s[f_sel].cuda().contiguous(), o[f_sel].cuda().contiguous(), sh[f_sel].cuda().contiguous()
+                um, uq, us, uo, ush = m[u_sel].cuda().contiguous(), q[u_sel].cuda().contiguous(), s[u_sel].cuda().contiguous(), o[u_sel].cuda().contiguous(), sh[u_sel].cuda().contiguous()
+                rm, rq, rs, ro, rsh = m[r_sel].cuda().contiguous(), q[r_sel].cuda().contiguous(), s[r_sel].cuda().contiguous(), o[r_sel].cuda().contiguous(), sh[r_sel].cuda().contiguous()
 
                 res_by_m = {"flowgs": [], "grendel": [], "retinags": []}
                 for cam, _ in views:
                     r_fg, _, _ = benchmark_distributed_view(
                         ext, rank, N, M_val,
-                        m[f_idx], q[f_idx], s[f_idx], o[f_idx].contiguous(), sh[f_idx],
+                        fm, fq, fs, fo, fsh,
                         sh_deg, f_lsh, f_s2n, f_tree, cam, 1920,
                         "amortized", 4, async_pipeline=True, enable_skip=True, enable_offload=True,
                         trials=args.trials, partition_policy="hybrid2d",
                     )
                     r_gr, _, _ = benchmark_distributed_view(
                         ext, rank, N, N,
-                        m[u_idx], q[u_idx], s[u_idx], o[u_idx].contiguous(), sh[u_idx],
+                        um, uq, us, uo, ush,
                         sh_deg, u_lsh, u_s2n, None, cam, 1920,
                         "splat_only", 1, async_pipeline=False, enable_skip=False, enable_offload=False,
                         trials=args.trials, partition_policy="count2d",
                     )
                     r_rt, _, _ = benchmark_distributed_view(
                         ext, rank, N, N,
-                        m[r_idx], q[r_idx], s[r_idx], o[r_idx].contiguous(), sh[r_idx],
+                        rm, rq, rs, ro, rsh,
                         sh_deg, r_lsh, r_s2n, r_tree, cam, 1920,
                         "patch_only", 1, async_pipeline=False, enable_skip=False, enable_offload=False, trials=args.trials,
                         partition_policy="static", retina_aabbs=r_aabbs, retina_g_off=r_off, retina_g_sh=r_sh,
@@ -117,6 +121,7 @@ def main():
                     res_by_m["flowgs"].append(r_fg)
                     res_by_m["grendel"].append(r_gr)
                     res_by_m["retinags"].append(r_rt)
+                del fm, fq, fs, fo, fsh, um, uq, us, uo, ush, rm, rq, rs, ro, rsh
 
                 entry = {"n_gauss": n_gauss, "fp32_gb": round(n_gauss * 236.0 / 1e9, 2)}
                 for m_name, rows in res_by_m.items():

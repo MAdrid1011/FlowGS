@@ -16,6 +16,9 @@ FlowGS/
 │   ├── kd_partition.py            # Offline balanced 3D KD-Tree, subtree interleaving, O(M) visibility order & RetinaGS boundary AABBs
 │   ├── amortized_selector.py      # Cross-tile amortized byte-cost heuristic & narrow-interval exact fallback
 │   ├── stage_pipeline.py          # View-depth quantile stage runner & RetinaGS intersection expansion
+│   ├── routing.py                 # Compact 4 B/tile Stage-0 far-stage workload forecast exchange
+│   ├── metrics.py                 # Concurrent multi-view request & batch latency statistics
+│   ├── provenance.py              # Runtime schema & source fingerprint metadata
 │   └── transmittance_sched.py     # Hybrid 2D base partition, Stage-0 hardware T_max model, Patch-First offload
 ├── benchmarks/
 │   ├── run_cluster_distributed.py # Core N-node (4-32 node) torchrun async distributed runtime (dual CUDA streams, pinned ring buffers, non-blocking All-to-All & hidden Stage-0 sync)
@@ -32,8 +35,9 @@ FlowGS/
 │   ├── shape_bandwidth.sh         # Linux tc token-bucket Ethernet rate shaping helper (e.g., 5 GbE sweep)
 │   └── reproduce_all.sh           # Full 16-node (or 4-32 node) cluster reproduction & CSV export pipeline
 ├── tests/
+│   ├── test_distributed_runtime.py # CPU/Gloo regression tests for routing, fallback dedup, returns & latency populations
 │   └── test_kernel_parity.py      # Differential parity vs. gsplat 1.5.3, merge exactness, global quantile & offload test
-├── results/                       # Output directory populated at runtime by evaluators (no pre-baked logs committed)
+├── results/                       # Output directory populated at runtime by evaluators
 ├── Makefile
 ├── requirements.txt
 └── LICENSE
@@ -85,7 +89,7 @@ python3 benchmarks/export_golden_csvs.py --input results/distributed-v2/e2e_and_
 
 ### Routing and quality
 
-* For four stages, the home rank retains stages 0 and 1. Each source predicts splat intersections and remote patch groups separately for stages 2 and 3, using the base partition. The existing stage-0 splat exchange carries two int32 counts per destination tile in increasing tile order. Each owner adds its own compute work and charges only remote input to its receive estimate. The cluster sends `8 * (N - 1) * ntiles` extra bytes for these predictions. Skip-only runs omit them.
+* For four stages, the home rank retains stages 0 and 1. Each source predicts splat intersections and remote patch groups separately for stages 2 and 3, using the base partition. The existing stage-0 splat exchange carries two uint16 counts (4 B/tile) per destination tile in increasing tile order. Each owner adds its own compute work and charges only remote input to its receive estimate. The cluster sends `4 * (N - 1) * ntiles` extra bytes for these predictions. Skip-only runs omit them.
 * One compact SUM communicates the skip bitmap, per-node loads and bounded candidate slots. Its size excludes the prediction headers. Patch-First advertises tiles with predicted patch groups. Agnostic scheduling uses GPU cost only. Selection uses the home partition and transport uses the updated owner. A helper may consume a patch locally. Interval fallback can still remove all predicted cores. Inspect `migrated_core_patches` for the realized count.
 * An exact fallback record suppresses normal bounding-box expansion for its shard and tile even when no patch survives. The exact record itself bypasses the mask. Skipped tiles are excluded at expansion too.
 * In an audit, `flowgs_fp32_patch` replays the final FP16 home, skip and migration decisions with FP32 core and return payloads. Its timings include extra diagnostics and exclude online planning. Use it for quality only. `route_tiles` gives the final trial's tile, home and helper IDs. Over-selection uses the replay and prices FP16 payloads. Fallback and over-selection statistics are summed over source ranks.

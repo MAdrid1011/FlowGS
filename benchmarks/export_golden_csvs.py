@@ -88,7 +88,7 @@ def main():
     args = parser.parse_args()
     data = json.loads(args.input.read_text())
     if data.get("schema") != "flowgs-distributed-v2" or not data.get("runtime_sha256"):
-        parser.error("Expected a distributed v2 run with raw trials. Legacy summaries cannot be mixed with it.")
+        parser.error("Expected a flowgs-distributed-v2 JSON with raw trial records.")
     CSV_DIR = args.csv_dir or args.input.parent / "csv"
     CSV_DIR.mkdir(parents=True, exist_ok=True)
     export_traces(data, CSV_DIR)
@@ -139,7 +139,7 @@ def main():
     with open(CSV_DIR / "fig8b_latency_cdf.csv", "w", newline="") as f:
         csv.writer(f).writerows(rows_8b)
 
-    # 3) Fig. 9(a) & 9(b): Per-scene Latency Breakdown & Cross-Node Traffic
+    # 3) Fig. 9(a) & 9(b): Per-scene Latency Breakdown, Cross-Node Traffic & Lower Bound
     rows_9a = [
         ["group", "major_group", "minor_group", "bar", "segment", "Mean Latency (ms)"],
         ["__caption__", "", "", "", "", "(a) End-to-End Frame Latency Breakdown"],
@@ -147,6 +147,7 @@ def main():
         ["__palette__", "", "", "", "", "#3B82F6 #F59E0B #EF4444 #10B981 #64748B"],
     ]
     rows_9b = [["group", "label", "Traffic (MB/frame)"], ["__caption__", "", "(b) Cross-Node Traffic"]]
+    rows_9b_lb = [["group", "label", "Lower Bound (MB)"]]
     for s_key, s_disp in SCENES:
         if s_key not in data["scenes"]:
             continue
@@ -157,10 +158,16 @@ def main():
             for seg_name, seg_val in [("Frontend", fe), ("Pre-blend+Comm", pb_cm), ("Backend", be), ("Sync/Merge", mg)]:
                 rows_9a.append([f"{s_disp}-{tag}", s_disp, tag, "Latency", seg_name, f"{seg_val:.3f}"])
             rows_9b.append([s_disp, disp, f"{float(np.mean([_bytes_mb(v, m_key) for v in vs])):.2f}"])
+        lb_vals = [float(v["flowgs"].get("theoretical_min_mb", 0.0)) for v in vs]
+        if any(x > 0.0 for x in lb_vals):
+            rows_9b_lb.append([s_disp, "Theoretical Min", f"{float(np.mean(lb_vals)):.2f}"])
     with open(CSV_DIR / "fig9a_breakdown.csv", "w", newline="") as f:
         csv.writer(f).writerows(rows_9a)
     with open(CSV_DIR / "fig9b_traffic.csv", "w", newline="") as f:
         csv.writer(f).writerows(rows_9b)
+    if len(rows_9b_lb) > 1:
+        with open(CSV_DIR / "fig9b_lower_bound.csv", "w", newline="") as f:
+            csv.writer(f).writerows(rows_9b_lb)
 
     # 4) Fig. 10: Progressive Ablation (P95 Speedup + Norm. Traffic)
     ab_methods = [
@@ -193,7 +200,79 @@ def main():
     with open(CSV_DIR / "fig10_ablation_traffic.csv", "w", newline="") as f:
         csv.writer(f).writerows(rows_10_tr)
 
-    # 5) Table 2 & Sec. 6.3 Audits: FP32-vs-FP16 Error Decomposition, Over-Selection & Fallback Audit
+    # 5) Fig. 11 (Paper Fig. 12): Single-Stage Hybrid Selection (Raw-Count vs. Amortized) & Worst-View Fallback
+    def _fb_pct(v: dict, m_key: str) -> float:
+        r = _mrec(v, m_key)
+        cand = max(1, int(r.get("patch_cand_isect_count", 0)))
+        return 100.0 * float(r.get("fallback_isect_count", 0)) / cand
+
+    rows_11a_tr = [["group", "label", "Traffic (MB/frame)"]]
+    rows_11a_fb = [["group", "label", "Fallback (%)"]]
+    rows_11b_tr = [["group", "label", "Traffic (MB/frame)"]]
+    rows_11b_fb = [["group", "label", "Fallback (%)"]]
+    for s_key, s_disp in SCENES:
+        if s_key not in data["scenes"]:
+            continue
+        vs = data["scenes"][s_key]["views"]
+        if not vs or not all(mk in vs[0] for mk in ("grendel_hist", "m1_raw", "m1_amort")):
+            continue
+        for mk, disp in [("grendel_hist", "Grendel-GS"), ("m1_raw", "Raw-Count"), ("m1_amort", "Amortized")]:
+            rows_11a_tr.append([s_disp, disp, f"{float(np.mean([_bytes_mb(v, mk) for v in vs])):.2f}"])
+        fb_list = [_fb_pct(v, "m1_amort") for v in vs]
+        rows_11a_fb.append([s_disp, "Fallback (%)", f"{float(np.mean(fb_list)):.2f}"])
+        w_idx = int(np.argmax(fb_list))
+        wv = vs[w_idx]
+        for mk, disp in [("grendel_hist", "Grendel-GS"), ("m1_raw", "Raw-Count"), ("m1_amort", "Amortized")]:
+            rows_11b_tr.append([s_disp, disp, f"{_bytes_mb(wv, mk):.2f}"])
+        rows_11b_fb.append([s_disp, "Peak Fallback (%)", f"{fb_list[w_idx]:.2f}"])
+    if len(rows_11a_tr) > 1:
+        with open(CSV_DIR / "fig11a_m1_traffic.csv", "w", newline="") as f:
+            csv.writer(f).writerows(rows_11a_tr)
+        with open(CSV_DIR / "fig11a_m1_fallback.csv", "w", newline="") as f:
+            csv.writer(f).writerows(rows_11a_fb)
+        with open(CSV_DIR / "fig11b_m1_worst_traffic.csv", "w", newline="") as f:
+            csv.writer(f).writerows(rows_11b_tr)
+        with open(CSV_DIR / "fig11b_m1_worst_fallback.csv", "w", newline="") as f:
+            csv.writer(f).writerows(rows_11b_fb)
+
+    # 6) Fig. 12 (Paper Fig. 13): Stage-0 Predictor R^2, Extra Offload Traffic & Tail CDF
+    rows_12a_r2 = [["group", "label", "R^2"]]
+    rows_12a_ov = [["group", "label", "Extra Traffic (%)"]]
+    rows_12b_cdf = [["series", "Frame Latency (ms)"]]
+    for s_key, s_disp in SCENES:
+        if s_key not in data["scenes"]:
+            continue
+        vs = data["scenes"][s_key]["views"]
+        if not vs or not all(mk in vs[0] for mk in ("m2_skip", "m2_agnostic", "flowgs")):
+            continue
+        r2_vals = [float(v["flowgs"].get("pred_r2", 0.0)) for v in vs if float(v["flowgs"].get("pred_r2", 0.0)) > 0.0]
+        if r2_vals:
+            rows_12a_r2.append([s_disp, "Predictor R^2", f"{float(np.mean(r2_vals)):.3f}"])
+        base_sk = float(np.mean([_bytes_mb(v, "m2_skip") for v in vs]))
+        ag_mb = float(np.mean([_bytes_mb(v, "m2_agnostic") for v in vs]))
+        pf_mb = float(np.mean([_bytes_mb(v, "flowgs") for v in vs]))
+        rows_12a_ov.append([s_disp, "Splat-Agnostic", f"{(ag_mb / max(1e-6, base_sk) - 1.0) * 100.0:.2f}"])
+        rows_12a_ov.append([s_disp, "Patch-First", f"{(pf_mb / max(1e-6, base_sk) - 1.0) * 100.0:.2f}"])
+    for mk, disp in [("m2_skip", "No-Offload"), ("m2_agnostic", "Splat-Agnostic"), ("flowgs", "Patch-First")]:
+        for s_key, _ in SCENES:
+            if s_key not in data["scenes"]:
+                continue
+            vs = data["scenes"][s_key]["views"]
+            if not vs or mk not in vs[0]:
+                continue
+            for v in vs:
+                rows_12b_cdf.append([disp, f"{_lat_ms(v, mk):.4f}"])
+    if len(rows_12a_r2) > 1:
+        with open(CSV_DIR / "fig12a_m2_r2.csv", "w", newline="") as f:
+            csv.writer(f).writerows(rows_12a_r2)
+    if len(rows_12a_ov) > 1:
+        with open(CSV_DIR / "fig12a_m2_overhead.csv", "w", newline="") as f:
+            csv.writer(f).writerows(rows_12a_ov)
+    if len(rows_12b_cdf) > 1:
+        with open(CSV_DIR / "fig12b_m2_tail_cdf.csv", "w", newline="") as f:
+            csv.writer(f).writerows(rows_12b_cdf)
+
+    # 7) Table 2 & Sec. 6.3 Audits: FP32-vs-FP16 Error Decomposition, Over-Selection & Fallback Audit
     rows_audit = [
         [
             "Scene", "Views", "FlowGS_FP16_PSNR", "FlowGS_FP32Patch_PSNR", "FlowGS_vsRef_dB",

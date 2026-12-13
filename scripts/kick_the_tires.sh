@@ -9,17 +9,20 @@ PY="${FLOWGS_PYTHON:-python3}"
 DATA_ROOT="${FLOWGS_DATA_ROOT:-./data}"
 cd "$(dirname "$0")/.."
 
-echo "=== [AE Kick-the-Tires 1/2] Differential CUDA Kernel Parity & Exactness Suite ==="
+echo "=== [AE Kick-the-Tires 1/3] CPU/Gloo Distributed Routing & Deduplication Regression Suite ==="
+"$PY" tests/test_distributed_runtime.py -v
+
+echo "=== [AE Kick-the-Tires 2/3] Differential CUDA Kernel Parity & Exactness Suite ==="
 FLOWGS_DATA_ROOT="$DATA_ROOT" "$PY" tests/test_kernel_parity.py
 
 if [ -f "$DATA_ROOT/bicycle/point_cloud.ply" ]; then
-  echo "=== [AE Kick-the-Tires 2/2] Live 2-Rank torchrun Distributed + Concurrent Verification (bicycle) ==="
+  echo "=== [AE Kick-the-Tires 3/3] Live 2-Rank torchrun Distributed + Concurrent Verification (bicycle) ==="
   torchrun --standalone --nproc_per_node=2 \
     benchmarks/run_cluster_distributed.py \
     --data_root "$DATA_ROOT" --scenes bicycle --max_views 2 --trials 2 --concurrent_views 2 \
     --out results/kick_the_tires.json
 else
-  echo "=== [AE Kick-the-Tires 2/2] Live 2-Rank torchrun Distributed + Concurrent Verification (--synthetic) ==="
+  echo "=== [AE Kick-the-Tires 3/3] Live 2-Rank torchrun Distributed + Concurrent Verification (--synthetic) ==="
   torchrun --standalone --nproc_per_node=2 \
     benchmarks/run_cluster_distributed.py \
     --synthetic --max_views 2 --trials 2 --concurrent_views 2 \

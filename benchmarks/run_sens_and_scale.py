@@ -81,7 +81,7 @@ def main():
 
     for scene in args.scenes:
         sdir = data_root / scene
-        means, quats, scales, opacities, sh = load_ply(str(sdir / "point_cloud.ply"))
+        means, quats, scales, opacities, sh = load_ply(str(sdir / "point_cloud.ply"), device="cpu")
         sh_deg = int(round(math.sqrt(sh.shape[1]))) - 1
         views_all = load_test_views(sdir, max_views=None)
         if args.num_views > 0 and args.num_views < len(views_all):
@@ -95,11 +95,14 @@ def main():
                 vlist = views
             parts = prepare_rank_partitions(means, quats, scales, opacities, sh, rank, N, M_val)
             f_idx, f_lsh, f_s2n, f_tree = parts["flow"]
+            f_sel = f_idx.cpu()
+            fm, fq, fs = means[f_sel].cuda().contiguous(), quats[f_sel].cuda().contiguous(), scales[f_sel].cuda().contiguous()
+            fo, fsh = opacities[f_sel].cuda().contiguous(), sh[f_sel].cuda().contiguous()
             rows = []
             for cam, _ in vlist:
                 r, _, _ = benchmark_distributed_view(
                     ext, rank, N, M_val,
-                    means[f_idx], quats[f_idx], scales[f_idx], opacities[f_idx].contiguous(), sh[f_idx],
+                    fm, fq, fs, fo, fsh,
                     sh_deg, f_lsh, f_s2n, f_tree, cam, target_w,
                     "amortized", W_val, async_pipeline=(W_val > 1),
                     enable_skip=(W_val > 1), enable_offload=(W_val > 1 and offload_frac > 0),
@@ -107,6 +110,8 @@ def main():
                     partition_policy="hybrid2d", bw_gbps=float(args.bw_label),
                 )
                 rows.append(r)
+            del fm, fq, fs, fo, fsh
+            torch.cuda.empty_cache()
             return summarize_rows(rows)
 
         def eval_triple(target_w=1920):
@@ -115,31 +120,37 @@ def main():
             f_idx, f_lsh, f_s2n, f_tree = parts["flow"]
             u_idx, u_lsh, u_s2n, _ = parts["unif"]
             r_idx, r_lsh, r_s2n, r_tree, r_aabbs, r_off, r_sh = parts["retina"]
+            f_sel, u_sel, r_sel = f_idx.cpu(), u_idx.cpu(), r_idx.cpu()
+            fm, fq, fs, fo, fsh = means[f_sel].cuda().contiguous(), quats[f_sel].cuda().contiguous(), scales[f_sel].cuda().contiguous(), opacities[f_sel].cuda().contiguous(), sh[f_sel].cuda().contiguous()
+            um, uq, us, uo, ush = means[u_sel].cuda().contiguous(), quats[u_sel].cuda().contiguous(), scales[u_sel].cuda().contiguous(), opacities[u_sel].cuda().contiguous(), sh[u_sel].cuda().contiguous()
+            rm, rq, rs, ro, rsh = means[r_sel].cuda().contiguous(), quats[r_sel].cuda().contiguous(), scales[r_sel].cuda().contiguous(), opacities[r_sel].cuda().contiguous(), sh[r_sel].cuda().contiguous()
             fg_r, gr_r, rt_r = [], [], []
             for cam, _ in views:
                 r1, _, _ = benchmark_distributed_view(
                     ext, rank, N, M_val,
-                    means[f_idx], quats[f_idx], scales[f_idx], opacities[f_idx].contiguous(), sh[f_idx],
+                    fm, fq, fs, fo, fsh,
                     sh_deg, f_lsh, f_s2n, f_tree, cam, target_w,
                     "amortized", 4, async_pipeline=True, enable_skip=True, enable_offload=True,
                     trials=args.trials, partition_policy="hybrid2d", bw_gbps=float(args.bw_label),
                 )
                 r2, _, _ = benchmark_distributed_view(
                     ext, rank, N, N,
-                    means[u_idx], quats[u_idx], scales[u_idx], opacities[u_idx].contiguous(), sh[u_idx],
+                    um, uq, us, uo, ush,
                     sh_deg, u_lsh, u_s2n, None, cam, target_w,
                     "splat_only", 1, async_pipeline=False, enable_skip=False, enable_offload=False,
                     trials=args.trials, partition_policy="count2d", bw_gbps=float(args.bw_label),
                 )
                 r3, _, _ = benchmark_distributed_view(
                     ext, rank, N, N,
-                    means[r_idx], quats[r_idx], scales[r_idx], opacities[r_idx].contiguous(), sh[r_idx],
+                    rm, rq, rs, ro, rsh,
                     sh_deg, r_lsh, r_s2n, r_tree, cam, target_w,
                     "patch_only", 1, async_pipeline=False, enable_skip=False, enable_offload=False,
                     trials=args.trials, partition_policy="static", bw_gbps=float(args.bw_label),
                     retina_aabbs=r_aabbs, retina_g_off=r_off, retina_g_sh=r_sh,
                 )
                 fg_r.append(r1); gr_r.append(r2); rt_r.append(r3)
+            del fm, fq, fs, fo, fsh, um, uq, us, uo, ush, rm, rq, rs, ro, rsh
+            torch.cuda.empty_cache()
             return {
                 "flowgs": summarize_rows(fg_r),
                 "grendel": summarize_rows(gr_r),

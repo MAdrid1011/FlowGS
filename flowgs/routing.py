@@ -34,16 +34,15 @@ def predict_far_counts(fid, tiles, shards, stages, shard_to_node, base, pv, n_no
 
 
 def attach_far_counts(buffers, counts, owners, rank):
-    """Prefix each peer's S0 stream with two int32 counts per home tile, in tile order."""
-    if counts.max(initial=0) > np.iinfo(np.int32).max:
-        raise OverflowError("Far-stage count exceeds the int32 wire format")
+    """Prefix each peer's S0 stream with two uint16 counts (4 B/tile) per home tile, in tile order."""
+    clipped = np.clip(counts, 0, np.iinfo(np.uint16).max).astype(np.uint16)
     out = list(buffers)
     sent = 0
     for dst, buf in enumerate(buffers):
         if dst == rank:
             continue
-        header = counts[owners == dst].astype(np.int32).view(np.uint8).ravel()
-        out[dst] = torch.cat((torch.from_numpy(header), buf))
+        header = clipped[owners == dst].view(np.uint8).ravel()
+        out[dst] = torch.cat((torch.from_numpy(header.copy()), buf))
         sent += header.nbytes
     return out, sent
 
@@ -51,8 +50,8 @@ def attach_far_counts(buffers, counts, owners, rank):
 def split_far_counts(received, lengths, counts, owners, rank):
     """Restore S0 splats and the owner's compute counts, patch counts and remote splat counts."""
     mine = owners == rank
-    size = int(mine.sum()) * 8
-    remote = np.zeros((size // 8, 2), dtype=np.int64)
+    size = int(mine.sum()) * 4
+    remote = np.zeros((size // 4, 2), dtype=np.int64)
     splats = []
     for src, chunk in enumerate(received.split(lengths)):
         if src == rank:
@@ -61,7 +60,7 @@ def split_far_counts(received, lengths, counts, owners, rank):
             continue
         if chunk.numel() < size or (chunk.numel() - size) % 48:
             raise ValueError("Invalid Stage-0 work header or splat record size")
-        remote += chunk[:size].numpy().view(np.int32).reshape(-1, 2)
+        remote += chunk[:size].numpy().view(np.uint16).reshape(-1, 2).astype(np.int64)
         splats.append(chunk[size:])
     total = np.zeros_like(counts, dtype=np.int64)
     total[mine] = counts[mine] + remote

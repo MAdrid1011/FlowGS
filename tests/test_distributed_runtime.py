@@ -43,7 +43,7 @@ def gloo_worker(rank, n, filename):
         work, recv, lengths, sent = rt.start_stage0_splats(buffers, counts, owners, rank)
         work.wait()
         raw, forecast = split_far_counts(recv, lengths, counts, owners, rank)
-        assert sent == 8 * 20 * (n - 1)
+        assert sent == 4 * 20 * (n - 1)
         assert raw.tolist() == [s for s in range(n) if s != rank for _ in range(48)]
         assert forecast[1].sum() == (n - 1 if rank == 0 else 0)
         t = torch.ones(len(owners))

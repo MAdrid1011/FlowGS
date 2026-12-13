@@ -7,7 +7,7 @@ Launches via `torchrun` across N Ethernet-connected GPUs (e.g., 16-node Jetson A
            --master_addr=$MASTER_IP --master_port=29500 \
            benchmarks/run_cluster_distributed.py --data_root $FLOWGS_DATA_ROOT
 
-True asynchronous multi-node execution semantics (zero synthetic placeholders, zero analytic replay):
+True asynchronous multi-node execution semantics:
   1. Each rank r in [0, N) loads ONLY its assigned 1/N Gaussians (interleaved KD-Tree micro-shards
      for FlowGS, uniform 1/N Gaussians for Grendel-GS/LPT, or boundary-replicated KD-Tree sub-volume
      for RetinaGS) and runs `gsplat` frontend projection & tile binning locally.
@@ -1050,18 +1050,23 @@ def benchmark_distributed_view(
         n_migrated = 0
         dead_pct = 0.0
         tile_cyc_accum = torch.zeros(ntiles, dtype=torch.float32, device=dev)
+        far_cyc_accum = torch.zeros(ntiles, dtype=torch.float32, device=dev)
+        pred_cyc_w0_loc = np.zeros(ntiles, dtype=np.float64)
 
         # Pending async Stage-0 compact 3.2 KB route-sync handle (hidden behind Stage 1!)
         sync_work = None
         sync_buf_cpu = None
         sync_payload_bytes_last = 0
         sync_wait_ms_acc = 0.0
+        return_merge_ms = 0.0
         t_rast_w0_ms = 0.5
         fb_isect_acc = 0
         cand_isect_acc = 0
         ov_grp_acc = 0
         tot_rem_grp_acc = 0
         ov_excess_b_acc = 0.0
+        theo_min_mb_acc = 0.0
+        pred_r2_last = 0.0
 
         forecast_bytes = interval_bytes = return_bytes = 0
         interval_waits = []
@@ -1070,6 +1075,7 @@ def benchmark_distributed_view(
         far_work = None
         t_pb_comm_acc = 0.0
         t_rast_acc = 0.0
+        rast_events: list[tuple[int, torch.cuda.Event, torch.cuda.Event]] = []
 
         for w in range(W_stages):
             # Complete hidden compact 3.2 KB Stage-0 sync just before entering Far Stage (w == far_start_stage)
@@ -1136,6 +1142,7 @@ def benchmark_distributed_view(
                 ov_grp_acc += int(sel["overselect_groups"])
                 tot_rem_grp_acc += int(sel["total_remote_groups"])
                 ov_excess_b_acc += float(sel["overselect_excess_bytes"])
+                theo_min_mb_acc += float(sel["theoretical_min_mb"])
             icp = sel["isect_in_core_patch"]
             is_fb = sel["isect_is_fallback"]
             core_idx = torch.where(icp)[0]
@@ -1299,12 +1306,20 @@ def benchmark_distributed_view(
 
                 t_tmax = torch.empty(ntiles, dtype=torch.float32, device=dev)
                 t_cyc = torch.empty(ntiles, dtype=torch.int64, device=dev)
+                ev_rs = torch.cuda.Event(enable_timing=True)
+                ev_re = torch.cuda.Event(enable_timing=True)
+                ev_rs.record(stream_rast)
                 ext.launch_unified_hybrid_compositor(
                     H, W, th_n, tw, 1 if w == 0 else 0,
                     toff, st_toks, u_m2d, u_con, u_col, u_opac,
                     all_prgba, state_rgba, out_rgb, t_tmax, t_cyc,
                 )
-                tile_cyc_accum += torch.where(tile_owner_cur == rank, t_cyc.float(), torch.zeros_like(tile_cyc_accum))
+                ev_re.record(stream_rast)
+                rast_events.append((w, ev_rs, ev_re))
+                own_cur_mask = (tile_owner_cur == rank)
+                tile_cyc_accum += torch.where(own_cur_mask, t_cyc.float(), torch.zeros_like(tile_cyc_accum))
+                if w >= far_start_stage:
+                    far_cyc_accum += torch.where(own_cur_mask, t_cyc.float(), torch.zeros_like(far_cyc_accum))
 
             if not async_pipeline or w == 0 or w == W_stages - 1:
                 stream_rast.synchronize()
@@ -1316,6 +1331,16 @@ def benchmark_distributed_view(
 
             # Launch NON-BLOCKING compact 3.2 KB single-round Stage-0 route sync hidden behind Stage 1 (w == 1)!
             if w == 0 and W_stages > 1 and (enable_skip or enable_offload) and replay_route is None:
+                if t_idx == trials and far_work is not None:
+                    p_cyc_loc, _ = predict_remaining_load(
+                        t_tmax.cpu().numpy().astype(np.float64),
+                        far_work[0], far_work[1],
+                        t_cyc.cpu().numpy().astype(np.float64),
+                        tcnt.cpu().numpy().astype(np.float64),
+                        beta=beta, gamma=gamma, eps=1e-4,
+                    )
+                    my_t = (own_base_np == rank)
+                    pred_cyc_w0_loc[my_t] = p_cyc_loc[my_t]
                 sync_work, sync_buf_cpu = launch_route(
                     rank, N, own_base_np, t_tmax, t_cyc, tcnt, far_work,
                     t_rast_w0_ms, bw_gbps, fraction, beta, gamma, patch_first,
@@ -1324,20 +1349,35 @@ def benchmark_distributed_view(
                 total_tx_bytes += int(round(2.0 * (N - 1) / N * sync_payload_bytes_last))
 
         if n_migrated:
+            t_rm0 = time.perf_counter()
             return_bytes, ret_payload = return_far_tiles(
                 ext, state_rgba, out_rgb, tw, own_base_np, own_far_np, rank, N, patch_dtype, stream_rast,
             )
+            stream_rast.synchronize()
+            return_merge_ms = (time.perf_counter() - t_rm0) * 1000.0
             total_tx_bytes += return_bytes
             payload_tx_bytes += ret_payload
 
         torch.cuda.synchronize()
         t_frame1 = time.perf_counter()
-        # Measure local framebuffer completion. Collect rank timings outside the timed region.
+        # Measure local framebuffer completion with exact non-negative phase decomposition.
         if t_idx >= 1:
             local_ms = (t_frame1 - t_frame0) * 1000.0
             local_fe = (t_after_fe - t_frame0) * 1000.0
-            local_ctrl = local_ms - local_fe - t_pb_comm_acc - t_rast_acc
-            timing = torch.tensor([local_ms, local_fe, t_pb_comm_acc, t_rast_acc, local_ctrl,
+            local_ctrl = max(0.0, sync_wait_ms_acc + return_merge_ms)
+            rem_ms = max(0.0, local_ms - local_fe - local_ctrl)
+            if async_pipeline and W_stages > 1:
+                # Exposed backend GPU rasterization on critical path: un-overlapped Stage 0 and final Stage (W-1)
+                exposed_be_ms = sum(
+                    float(es.elapsed_time(ee))
+                    for sw, es, ee in rast_events
+                    if sw == 0 or sw == W_stages - 1
+                )
+                local_be = min(rem_ms, max(0.0, exposed_be_ms))
+            else:
+                local_be = min(rem_ms, max(0.0, t_rast_acc))
+            local_pb_comm = max(0.0, rem_ms - local_be)
+            timing = torch.tensor([local_ms, local_fe, local_pb_comm, local_be, local_ctrl,
                                    sync_wait_ms_acc, *interval_waits], dtype=torch.float64)
             all_timings = [torch.empty_like(timing) for _ in range(N)]
             dist.all_gather(all_timings, timing)
@@ -1374,10 +1414,22 @@ def benchmark_distributed_view(
         if t_idx == trials:
             if capture_route is not None:
                 capture_route.update(base=own_base_np.copy(), skip=skip_bm.copy(), far=own_far_np.copy())
-            stats = torch.tensor([fb_isect_acc, cand_isect_acc, ov_grp_acc, tot_rem_grp_acc, ov_excess_b_acc],
-                                 dtype=torch.float64)
+            stats = torch.tensor([fb_isect_acc, cand_isect_acc, ov_grp_acc, tot_rem_grp_acc,
+                                  ov_excess_b_acc, theo_min_mb_acc], dtype=torch.float64)
             dist.all_reduce(stats, op=dist.ReduceOp.SUM)
-            fb_isect_acc, cand_isect_acc, ov_grp_acc, tot_rem_grp_acc, ov_excess_b_acc = stats.tolist()
+            fb_isect_acc, cand_isect_acc, ov_grp_acc, tot_rem_grp_acc, ov_excess_b_acc, theo_min_mb_acc = stats.tolist()
+            # Stage-0 remaining-load prediction R^2 audit across alive tiles
+            if W_stages > 1 and enable_offload and replay_route is None:
+                p_all = torch.from_numpy(pred_cyc_w0_loc).to(torch.float64)
+                f_all = far_cyc_accum.cpu().to(torch.float64)
+                dist.all_reduce(p_all, op=dist.ReduceOp.SUM)
+                dist.all_reduce(f_all, op=dist.ReduceOp.SUM)
+                p_np = p_all.numpy()
+                f_np = f_all.numpy()
+                valid_r2 = (~skip_bm) & (f_np > 0.0) & (p_np > 0.0)
+                if int(valid_r2.sum()) >= 3:
+                    cc = float(np.corrcoef(p_np[valid_r2], f_np[valid_r2])[0, 1])
+                    pred_r2_last = round(cc * cc, 4) if math.isfinite(cc) else 0.0
             # Exact global per-stage active intersection distribution for load-balance audit
             st_cnt_loc = torch.bincount(isect_stage.long(), minlength=W_stages).float().cpu() if fid.numel() > 0 else torch.zeros(W_stages, dtype=torch.float32)
             dist.all_reduce(st_cnt_loc, op=dist.ReduceOp.SUM)
@@ -1432,6 +1484,8 @@ def benchmark_distributed_view(
         "overselect_groups": int(ov_grp_acc),
         "total_remote_groups": int(tot_rem_grp_acc),
         "overselect_excess_bytes": float(ov_excess_b_acc),
+        "theoretical_min_mb": round(float(theo_min_mb_acc), 4),
+        "pred_r2": float(pred_r2_last),
     }
     if rank == 0 and final_full_rgb is not None:
         if ref_img is not None:
