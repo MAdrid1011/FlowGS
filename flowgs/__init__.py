@@ -4,4 +4,3 @@ from .kd_partition import build_kdtree_microshards, bsp_front_to_back_order
 from .amortized_selector import select_hybrid_representation
 from .stage_pipeline import partition_depth_stages, run_depth_stage
 from .transmittance_sched import hybrid_2d_base_partition, predict_remaining_load, schedule_far_offload
-from .cluster_model import ClusterLinkConfig, simulate_cluster_frame

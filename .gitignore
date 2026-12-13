@@ -1,11 +1,11 @@
 __pycache__/
 *.py[cod]
 *.so
+*.o
 build/
 dist/
 *.egg-info/
 .DS_Store
 data/
-results/*.log
-results/verify_*.json
-results/kick_the_tires.json
+results/*
+!results/.gitkeep

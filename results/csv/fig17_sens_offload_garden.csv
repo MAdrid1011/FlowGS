@@ -1,9 +1,0 @@
-group,x,P95 Latency (ms),Extra Traffic (%)
-__xlabel__,Offload Budget (%),,
-__caption__,,(b) Garden,
-__interp__,,5,
-,0,10.96,0.00
-,2,10.04,4.42
-,5,9.40,9.69
-,10,9.60,14.93
-,20,10.31,17.10

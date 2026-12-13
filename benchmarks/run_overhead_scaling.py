@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
-"""Measure 3-scene FlowGS overhead scaling (Memory vs N, Ctrl+Merge vs N, KD-Tree Build vs 1x-8x) on AGX Orin."""
+"""
+FlowGS Multi-Node Overhead Scaling Profiler (Memory vs. N, Runtime Sync+Merge vs. N, KD-Tree Build vs. G).
+
+Launches via `torchrun` across N Ethernet-connected GPUs (e.g., N in {4, 8, 16, 32}):
+  torchrun --nnodes=16 --nproc_per_node=1 --node_rank=$RANK \
+           --master_addr=$MASTER_IP --master_port=29500 \
+           benchmarks/run_overhead_scaling.py --data_root $FLOWGS_DATA_ROOT
+"""
 from __future__ import annotations
 
+import argparse
 import gc
 import json
 import math
@@ -12,134 +20,116 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from csrc.build_ext import load_flowgs_ext
-from flowgs.io_utils import load_ply, load_test_views
-from flowgs.kd_partition import build_kdtree_microshards, bsp_front_to_back_order
-from flowgs.transmittance_sched import hybrid_2d_base_partition
-from flowgs.cluster_model import ClusterLinkConfig, stall_and_ratio
-from benchmarks.run_e2e_and_ablation import run_multistage_config
-from benchmarks.run_sens_and_scale import project_view
+from flowgs.io_utils import load_ply, load_test_views, cam_to_viewmat_K
+from flowgs.kd_partition import build_kdtree_microshards
+from benchmarks.run_cluster_distributed import init_distributed
 from benchmarks.run_scale_gauss import densify_scene
 
 
 def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--data_root", default=os.environ.get("FLOWGS_DATA_ROOT", "./data"))
+    p.add_argument("--scenes", nargs="+", default=["bicycle", "garden", "drjohnson"])
+    p.add_argument("--out", default="results/overhead_scaling.json")
+    args = p.parse_args()
+
+    rank, N = init_distributed()
     ext = load_flowgs_ext()
-    data_root = Path(os.environ.get("FLOWGS_DATA_ROOT", "./data"))
-    scenes = ["bicycle", "garden", "drjohnson"]
-    out = {"mem_N": {}, "ctrl_N": {}, "kd_scale": {}}
+    data_root = Path(args.data_root)
+    M = max(128, 8 * N)
+    out = {"world_size": N, "mem_N": {}, "ctrl_N": {}, "kd_scale": {}}
 
     with torch.no_grad():
-        for sc in scenes:
+        for sc in args.scenes:
             sdir = data_root / sc
             bm, bq, bs, bo, bsh = load_ply(str(sdir / "point_cloud.ply"))
-            sh_deg = int(round(math.sqrt(bsh.shape[1]))) - 1
-            views_all = load_test_views(sdir, max_views=None)
-            idxs = np.linspace(0, len(views_all) - 1, 4, dtype=int)
-            views = [views_all[i] for i in idxs]
+            views = load_test_views(sdir, max_views=4)
+            _, _, W, H = cam_to_viewmat_K(views[0][0], target_w=1920)
+            tw, th_n = (W + 15) // 16, (H + 15) // 16
+            ntiles = tw * th_n
+
+            # 1) Exact per-node HBM footprint: 1/N Gaussians + [H, W, 4] FP32 state + masks/LUTs
             total_fp32_bytes = (bm.numel() + bq.numel() + bs.numel() + bo.numel() + bsh.numel()) * 4
-
-            _ = project_view(bm, bq, bs, bsh, sh_deg, views[0][0], 1920)
-            pvs = [project_view(bm, bq, bs, bsh, sh_deg, cam, 1920) for cam, _ in views]
-            H, W, ntiles = pvs[0]["H"], pvs[0]["W"], pvs[0]["ntiles"]
+            shard_mb = (total_fp32_bytes / float(N)) / 1e6
             state_mb = (H * W * 4 * 4) / 1e6
-
-            out["mem_N"][sc] = {}
-            out["ctrl_N"][sc] = {}
-            means_np = bm.cpu().numpy()
-
-            for N in [4, 8, 16, 32]:
-                M = max(128, 8 * N)
-                shard_mb = (total_fp32_bytes / N) / 1e6
-                mask_mb = (ntiles * M / 8.0 + ntiles * 2.0) / 1e6
-                out["mem_N"][sc][str(N)] = {
+            mask_kb = (ntiles * M / 8.0 + ntiles * 2.0) / 1024.0
+            out["mem_N"][sc] = {
+                str(N): {
                     "shard_mb": round(shard_mb, 3),
                     "state_mb": round(state_mb, 3),
-                    "mask_kb": round((ntiles * M / 8.0 + ntiles * 2.0) / 1024.0, 2),
-                    "total_mb": round(shard_mb + state_mb + mask_mb, 3),
+                    "mask_kb": round(mask_kb, 2),
+                    "total_mb": round(shard_mb + state_mb + mask_kb / 1024.0, 3),
                 }
-                s_ids_np, tree, s2n_np, _ = build_kdtree_microshards(means_np, M=M, N=N)
-                s_ids_g = torch.from_numpy(s_ids_np).cuda()
-                s2n_g = torch.from_numpy(s2n_np).cuda()
-                cfg1 = ClusterLinkConfig(num_nodes=N, bw_gbps=10.0, link_eff=0.865, rtt_alpha_us=50.0, concurrent_views=1)
-                cfgN = ClusterLinkConfig(num_nodes=N, bw_gbps=10.0, link_eff=0.865, rtt_alpha_us=50.0, concurrent_views=N)
-                ctrl_us_list = []
-                state_tmp = torch.zeros((H, W, 4), dtype=torch.float32, device="cuda")
-                rgb_tmp = torch.zeros((H, W, 3), dtype=torch.float32, device="cuda")
-                for pv in pvs:
-                    g_sh = s_ids_g[pv["fid"].long()].long()
-                    fe_cnt = torch.bincount(s2n_g[s_ids_g[pv["vmask"]].long()], minlength=N).cpu().numpy().astype(np.float64)
-                    _, fe_r = stall_and_ratio(fe_cnt)
-                    bsp_ord = bsp_front_to_back_order(tree, pv["cam_pos_np"])
-                    bsp_rk_np = np.zeros(M, dtype=np.int32)
-                    for rk, sid_i in enumerate(bsp_ord):
-                        bsp_rk_np[sid_i] = rk
-                    raw_cnt = pv["tcounts"].cpu().numpy().astype(np.float64)
-                    own = hybrid_2d_base_partition(np.maximum(raw_cnt.reshape(pv["th_n"], pv["tw"]), 1.0), N)
-                    r = run_multistage_config(
-                        ext=ext, cfg_single=cfg1, cfg_multi=cfgN,
-                        H=pv["H"], W=pv["W"], tw=pv["tw"], th_n=pv["th_n"], ntiles=pv["ntiles"],
-                        means2d=pv["m2d"], conics=pv["con"], colors=pv["col"],
-                        opacities=bo.contiguous(), depths=pv["dep"],
-                        fid=pv["fid"], itiles=pv["itiles"], g_shard=g_sh, shard_to_node=s2n_g,
-                        bsp_rank=torch.from_numpy(bsp_rk_np).cuda(),
-                        own_base_np=own, t_fe_1gpu=pv["t_fe"], fe_ratio=fe_r,
-                        M=M, num_stages=4, selection_mode="amortized", use_interval_split=True,
-                        async_pipeline=True, enable_skip=True, enable_offload=True,
-                        patch_first=True, offload_frac=0.05, beta=0.25, gamma=20.0,
-                    )
-                    # Steady-state 20-iteration median CUDA Event timing for actual migrated tiles
-                    n_mig = int(r["n_migrated"])
-                    sync_us = cfg1.sync_allgather_ms(int(r["sync_bytes"])) * 1000.0
-                    if n_mig > 0:
-                        mig_ids = torch.arange(n_mig, dtype=torch.int32, device="cuda")
-                        dummy = torch.zeros((n_mig, 256, 4), dtype=torch.float16, device="cuda")
-                        dummy[:, :, 3] = 1.0
-                        for _ in range(5):
-                            ext.launch_associative_merge(H, W, pv["tw"], mig_ids, dummy, state_tmp, rgb_tmp)
-                        torch.cuda.synchronize()
-                        ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-                        mts = []
-                        for _ in range(20):
-                            ev0.record()
-                            ext.launch_associative_merge(H, W, pv["tw"], mig_ids, dummy, state_tmp, rgb_tmp)
-                            ev1.record()
-                            torch.cuda.synchronize()
-                            mts.append(ev0.elapsed_time(ev1) * 1000.0)
-                        merge_us = float(np.median(mts))
-                    else:
-                        merge_us = 0.0
-                    ctrl_us_list.append(sync_us + merge_us)
-                out["ctrl_N"][sc][str(N)] = round(float(np.mean(ctrl_us_list)), 2)
-                del s_ids_g, s2n_g, state_tmp, rgb_tmp
+            }
 
-            out["kd_scale"][sc] = {}
-            for fac in [1, 2, 4, 6, 8]:
-                m, q, s, o, sh = densify_scene(bm, bq, bs, bo, bsh, fac)
-                m_np = m.cpu().numpy()
+            # 2) Live Ethernet Stage-0 tree sync (`dist.all_reduce`) + CUDA `launch_associative_merge`
+            sync_bytes = math.ceil(ntiles / 8.0) + 8 * N + 4 * int(round(ntiles * 0.05))
+            sync_t = torch.zeros(max(1, sync_bytes // 4), dtype=torch.int32)
+            for _ in range(5):
+                dist.all_reduce(sync_t, op=dist.ReduceOp.SUM)
+            dist.barrier()
+            sync_us_runs = []
+            for _ in range(20):
                 t0 = time.perf_counter()
-                _ = build_kdtree_microshards(m_np, M=128, N=16)
-                t_kd = time.perf_counter() - t0
-                out["kd_scale"][sc][f"{fac}x"] = {"n_gauss": int(m.shape[0]), "kd_s": round(t_kd, 3)}
-                if fac > 1:
-                    del m, q, s, o, sh
-                del m_np
-                gc.collect()
-                torch.cuda.empty_cache()
+                dist.all_reduce(sync_t, op=dist.ReduceOp.SUM)
+                sync_us_runs.append((time.perf_counter() - t0) * 1e6)
+            sync_us = float(np.median(sync_us_runs))
 
-            mem_str = {k: v["total_mb"] for k, v in out["mem_N"][sc].items()}
-            kd_str = {k: v["kd_s"] for k, v in out["kd_scale"][sc].items()}
-            print(f"[{sc}] mem_N={mem_str} | ctrl_N={out['ctrl_N'][sc]} | kd_scale={kd_str}", flush=True)
-            del bm, bq, bs, bo, bsh, pvs, means_np
+            n_mig = max(1, int(round(ntiles * 0.05 / N)))
+            mig_ids = torch.arange(n_mig, dtype=torch.int32, device="cuda")
+            dummy_far = torch.zeros((n_mig, 256, 4), dtype=torch.float16, device="cuda")
+            dummy_far[:, :, 3] = 1.0
+            state_tmp = torch.zeros((H, W, 4), dtype=torch.float32, device="cuda")
+            rgb_tmp = torch.zeros((H, W, 3), dtype=torch.float32, device="cuda")
+            for _ in range(5):
+                ext.launch_associative_merge(H, W, tw, mig_ids, dummy_far, state_tmp, rgb_tmp)
+            torch.cuda.synchronize()
+            ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            mts = []
+            for _ in range(20):
+                ev0.record()
+                ext.launch_associative_merge(H, W, tw, mig_ids, dummy_far, state_tmp, rgb_tmp)
+                ev1.record()
+                torch.cuda.synchronize()
+                mts.append(ev0.elapsed_time(ev1) * 1000.0)
+            merge_us = float(np.median(mts))
+            out["ctrl_N"][sc] = {str(N): round(sync_us + merge_us, 2)}
+
+            # 3) Offline KD-Tree build time across 1x-8x Gaussian counts (Rank 0)
+            out["kd_scale"][sc] = {}
+            if rank == 0:
+                for fac in [1, 2, 4, 6, 8]:
+                    m_d, _, _, _, _ = densify_scene(bm, bq, bs, bo, bsh, fac)
+                    m_np = m_d.cpu().numpy()
+                    t_runs = []
+                    for _ in range(3):
+                        _, _, _, bt = build_kdtree_microshards(m_np, M=128, N=16)
+                        t_runs.append(bt)
+                    out["kd_scale"][sc][f"{fac}x"] = {
+                        "n_gauss": int(m_d.shape[0]),
+                        "kd_build_s": round(float(np.median(t_runs)), 3),
+                    }
+                    if fac > 1:
+                        del m_d
+                    del m_np
+                    gc.collect()
+            dist.barrier()
+            del bm, bq, bs, bo, bsh, state_tmp, rgb_tmp, dummy_far
             gc.collect()
             torch.cuda.empty_cache()
 
-    out_path = REPO / "results/overhead_scaling.json"
-    out_path.write_text(json.dumps(out, indent=2))
-    print(f"[DONE] Saved {out_path}", flush=True)
+    if rank == 0:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(out, indent=2))
+        print(f"[DONE] Saved {N}-node overhead scaling results to {out_p}", flush=True)
+    dist.destroy_process_group()
 
 
 if __name__ == "__main__":

@@ -1,8 +1,0 @@
-group,x,Med. Latency (ms),Traffic (MB)
-__xlabel__,Micro-Shards (M),,
-__caption__,,(c) DrJohnson,
-,16,12.34,17.34
-,64,7.90,25.80
-,128,6.96,27.53
-,256,6.52,32.05
-,512,6.13,34.86

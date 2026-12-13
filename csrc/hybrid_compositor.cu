@@ -1,4 +1,5 @@
 #include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <stdint.h>
@@ -483,8 +484,9 @@ void launch_preblend_patches(
     if (num_patches == 0) return;
     dim3 grid(num_patches);
     dim3 block(16, 16);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     if (patch_rgba.scalar_type() == torch::kFloat32) {
-        preblend_patches_kernel<float><<<grid, block>>>(
+        preblend_patches_kernel<float><<<grid, block, 0, stream>>>(
             H, W, tile_w, num_patches,
             patch_tile_ids.data_ptr<int32_t>(),
             patch_offsets.data_ptr<int32_t>(),
@@ -499,7 +501,7 @@ void launch_preblend_patches(
             patch_cycles.data_ptr<int64_t>()
         );
     } else {
-        preblend_patches_kernel<__half><<<grid, block>>>(
+        preblend_patches_kernel<__half><<<grid, block, 0, stream>>>(
             H, W, tile_w, num_patches,
             patch_tile_ids.data_ptr<int32_t>(),
             patch_offsets.data_ptr<int32_t>(),
@@ -525,9 +527,10 @@ void launch_unified_hybrid_compositor(
 ) {
     dim3 grid(tile_w, tile_h);
     dim3 block(16, 16);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     if (patch_rgba.scalar_type() == torch::kFloat32) {
         const float* p_ptr = (patch_rgba.numel() > 0) ? patch_rgba.data_ptr<float>() : nullptr;
-        unified_hybrid_compositor_kernel<float><<<grid, block>>>(
+        unified_hybrid_compositor_kernel<float><<<grid, block, 0, stream>>>(
             H, W, tile_h, tile_w, is_first_wave,
             tile_token_offsets.data_ptr<int32_t>(),
             reinterpret_cast<const uint32_t*>(tile_tokens.data_ptr<int32_t>()),
@@ -545,7 +548,7 @@ void launch_unified_hybrid_compositor(
         const __half* p_ptr = (patch_rgba.numel() > 0)
             ? reinterpret_cast<const __half*>(patch_rgba.data_ptr<at::Half>())
             : nullptr;
-        unified_hybrid_compositor_kernel<__half><<<grid, block>>>(
+        unified_hybrid_compositor_kernel<__half><<<grid, block, 0, stream>>>(
             H, W, tile_h, tile_w, is_first_wave,
             tile_token_offsets.data_ptr<int32_t>(),
             reinterpret_cast<const uint32_t*>(tile_tokens.data_ptr<int32_t>()),
@@ -623,7 +626,8 @@ void launch_associative_merge(
     if (k == 0) return;
     dim3 grid(k);
     dim3 block(16, 16);
-    associative_merge_kernel<<<grid, block>>>(
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    associative_merge_kernel<<<grid, block, 0, stream>>>(
         H, W, tile_w, k,
         migrated_tile_ids.data_ptr<int32_t>(),
         reinterpret_cast<const __half*>(far_patch_rgba.data_ptr<at::Half>()),
@@ -646,8 +650,9 @@ void launch_preblend_patches_retinags(
     if (num_patches == 0) return;
     dim3 grid(num_patches);
     dim3 block(16, 16);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     if (patch_rgba.scalar_type() == torch::kFloat32) {
-        preblend_patches_retinags_kernel<float><<<grid, block>>>(
+        preblend_patches_retinags_kernel<float><<<grid, block, 0, stream>>>(
             H, W, tile_w, num_patches,
             patch_tile_ids.data_ptr<int32_t>(),
             patch_shard_ids.data_ptr<int32_t>(),
@@ -666,7 +671,7 @@ void launch_preblend_patches_retinags(
             patch_cycles.data_ptr<int64_t>()
         );
     } else {
-        preblend_patches_retinags_kernel<__half><<<grid, block>>>(
+        preblend_patches_retinags_kernel<__half><<<grid, block, 0, stream>>>(
             H, W, tile_w, num_patches,
             patch_tile_ids.data_ptr<int32_t>(),
             patch_shard_ids.data_ptr<int32_t>(),

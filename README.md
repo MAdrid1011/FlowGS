@@ -9,31 +9,28 @@
 ```text
 FlowGS/
 ├── csrc/
-│   ├── hybrid_compositor.cu       # Custom CUDA kernels: FP16/FP32 pre-blend, 1-bit dedup unified rasterizer, associative merge
-│   └── build_ext.py               # JIT CUDA C++ extension builder
+│   ├── hybrid_compositor.cu       # Custom CUDA kernels on hardware CUDA streams: FP16/FP32 pre-blend, RetinaGS ray-indicator kernel, 1-bit dedup unified rasterizer, associative merge
+│   └── build_ext.py               # JIT CUDA C++ extension builder (auto-detects target GPU compute capability)
 ├── flowgs/
 │   ├── io_utils.py                # PLY & test-view loaders, PSNR / SSIM / VGG-LPIPS metrics
-│   ├── kd_partition.py            # Offline balanced 3D KD-Tree, subtree interleaving, O(M) visibility order & RetinaGS AABBs
+│   ├── kd_partition.py            # Offline balanced 3D KD-Tree, subtree interleaving, O(M) visibility order & RetinaGS boundary AABBs
 │   ├── amortized_selector.py      # Cross-tile amortized byte-cost heuristic & narrow-interval exact fallback
-│   ├── stage_pipeline.py          # View-depth quantile stage runner, unified hybrid rasterizer & wire over-selection audit
-│   ├── transmittance_sched.py     # Hybrid 2D base partition, Stage-0 hardware T_max model, Patch-First offload
-│   └── cluster_model.py           # Critical-path breakdown accounting & single-board AE replay helper
+│   ├── stage_pipeline.py          # View-depth quantile stage runner & RetinaGS intersection expansion
+│   └── transmittance_sched.py     # Hybrid 2D base partition, Stage-0 hardware T_max model, Patch-First offload
 ├── benchmarks/
-│   ├── run_cluster_distributed.py # Primary 16-node (4-32 node) AGX Orin torchrun distributed rendering & evaluation driver
-│   ├── validate_multinode_cluster.py # N-node switched-Ethernet all-to-all mesh protocol & contention verification harness
-│   ├── calib_multinode_net.py     # Live LAN Jetson multi-board 2 KB patch transfer & associative merge verification
-│   ├── run_e2e_and_ablation.py    # Single-board AE deterministic E2E quality (FP16/FP32), traffic, ablation & audit driver
-│   ├── run_sens_and_scale.py      # Single-board AE sensitivity (M, W, offload, beta) & scaling replay driver
-│   ├── run_scale_gauss.py         # 1x-8x Gaussian-count scaling (up to 49.1M Gaussians / 11.58 GB FP32)
-│   ├── run_overhead_scaling.py    # Memory, runtime sync+merge, and offline KD-Tree asymptotic overhead benchmarks
+│   ├── run_cluster_distributed.py # Core N-node (4-32 node) torchrun async distributed runtime (dual CUDA streams, pinned ring buffers, non-blocking All-to-All & hidden Stage-0 sync)
+│   ├── run_e2e_and_ablation.py    # 16-node 6-scene 138-view E2E performance, quality, breakdown & decoupled ablation driver
+│   ├── run_sens_and_scale.py      # Multi-node sensitivity (M, W, offload, beta) & resolution/cluster/bandwidth scaling driver
+│   ├── run_scale_gauss.py         # Multi-node 1x-8x Gaussian density stress test (up to 49.1M Gaussians / 11.58 GB FP32)
+│   ├── run_overhead_scaling.py    # Multi-node HBM footprint, live Ethernet sync+merge, and offline KD-Tree build profiler
+│   ├── calib_multinode_net.py     # Pairwise Ethernet LAN 2 KB FP16 patch transfer & CUDA associative merge verifier
 │   ├── export_golden_csvs.py      # Export paper E2E, quality, breakdown, ablation & mechanism CSV datasets
 │   └── export_sens_scale_csvs.py  # Export paper scalability & sensitivity CSV datasets
 ├── scripts/
-│   ├── kick_the_tires.sh          # Fast (~3 min) single-Orin smoke test (Bicycle, 4 views)
-│   ├── run_cluster_16node.sh      # Primary 16-node Jetson AGX Orin 64GB torchrun cluster launcher
-│   ├── launch_hetero_cluster.sh   # Arbitrary-N heterogeneous Linux/CUDA SSH launcher
-│   └── reproduce_all.sh           # Full cluster reproduction (NNODES>=2 via torchrun) & 1-board AE verification suite
-├── results/                       # Recorded Jetson AGX Orin 64GB JSON & CSV evaluation artifacts
+│   ├── kick_the_tires.sh          # Fast (~2 min) live 2-rank torchrun smoke verification on 1 Jetson AGX Orin
+│   ├── run_cluster_16node.sh      # 16-node Jetson AGX Orin 64GB torchrun cluster launcher
+│   └── reproduce_all.sh           # Full 16-node (or 4-32 node) cluster reproduction & CSV export pipeline
+├── results/                       # Output directory populated at runtime by evaluators (no pre-baked logs committed)
 ├── Makefile
 ├── requirements.txt
 └── LICENSE
@@ -41,50 +38,31 @@ FlowGS/
 
 ## Hardware & Software Requirements
 
-- **Primary Evaluation Cluster**: Homogeneous NVIDIA Jetson AGX Orin 64GB cluster (default 16 nodes, scaling up to 32 nodes, MAXN mode at 1.30 GHz) interconnected over switched 10GbE Ethernet.
-- **Arbitrary-Scale & Heterogeneous GPU Deployment**: FlowGS's JIT CUDA builder (`csrc/build_ext.py`), generalized arbitrary-$N$ KD-Tree/2D partitioners (`flowgs/kd_partition.py`, `flowgs/transmittance_sched.py`), `torchrun` runtime (`benchmarks/run_cluster_distributed.py`), and pure-stdlib TCP mesh harness (`benchmarks/validate_multinode_cluster.py` + `scripts/launch_hetero_cluster.sh`) support deployment across arbitrary node counts $N \ge 2$ and heterogeneous Linux/CUDA platforms (mixed ARM64/x86\_64 CPUs, mixed CUDA compute capabilities, and arbitrary Ethernet topologies).
-- **Software Stack**: CUDA 12/13, PyTorch >= 2.4 (`torch.distributed` / `torchrun`), `gsplat==1.5.3`, Python 3.10+.
-- **Datasets**: Standard 30k-iteration pretrained 3DGS checkpoints (`bicycle`, `garden`, `stump`, `treehill`, `flowers`, `drjohnson` from Mip-NeRF 360 and Deep Blending) placed under `$FLOWGS_DATA_ROOT/<scene>/` with `point_cloud.ply`, `cameras.json`, and `gt/`.
+- **Primary Evaluation Cluster**: Homogeneous 16-node (scaling from 4 to 32 nodes) NVIDIA Jetson AGX Orin 64GB cluster (`MAXN` mode pinned at 1.30 GHz via `nvpmodel -m 0 && jetson_clocks`) interconnected over switched 10GbE Ethernet (using Linux `tc` shaping for 5 GbE and higher-speed switch ports for 25–40 GbE).
+- **Portable Arbitrary-$N$ Deployment**: FlowGS's JIT CUDA builder (`csrc/build_ext.py`), arbitrary-$N$ KD-Tree/2D partitioners, and `torchrun` Gloo runtime (`benchmarks/run_cluster_distributed.py`) run across any cluster size $N \ge 2$ and homogeneous or heterogeneous CUDA hosts.
+- **Software Stack**: Ubuntu 24.04.5 LTS, CUDA 12/13, PyTorch >= 2.4 (`torch.distributed` / `torchrun`), `gsplat==1.5.3`, Python 3.10+.
+- **Datasets**: Official 30,000-iteration FP32 3DGS checkpoints (`bicycle`, `garden`, `stump`, `treehill`, `flowers`, `drjohnson` from Mip-NeRF 360 and Deep Blending) placed under `$FLOWGS_DATA_ROOT/<scene>/` with `point_cloud.ply`, `cameras.json`, and `gt/`.
 
-## Quick Start
+## Quick Start & Artifact Reproduction
 
 ```bash
-# 1. Lock clocks on Jetson AGX Orin, install dependencies, and build the custom CUDA extension
+# 1. Lock clocks on each Jetson AGX Orin node, install dependencies, and compile CUDA kernels
 sudo nvpmodel -m 0 && sudo jetson_clocks
+export FLOWGS_DATA_ROOT=/path/to/3dgs_scenes
 pip install -r requirements.txt
 make build
 
-# 2. Fast artifact smoke test (~3 min on a single Jetson AGX Orin 64GB)
-make kick-the-tires DATA_ROOT=/path/to/3dgs_scenes
+# 2. Fast kick-the-tires distributed smoke verification on 1 Jetson AGX Orin node (2-rank torchrun)
+make kick-the-tires DATA_ROOT=$FLOWGS_DATA_ROOT
 
-# 3. Local multi-rank distributed smoke test (verifies torchrun distributed execution on 1 Orin)
-make cluster-smoke DATA_ROOT=/path/to/3dgs_scenes
+# 3. Full 16-node Jetson AGX Orin 10GbE cluster execution (launch identically on each rank r in 0..15)
+NNODES=16 NODE_RANK=<r> MASTER_ADDR=<RANK0_IP> make cluster-run DATA_ROOT=$FLOWGS_DATA_ROOT
 
-# 4. Primary 16-node (or 4-32 node) Jetson AGX Orin 10GbE cluster execution (run on each node rank 0..N-1)
-NNODES=16 NODE_RANK=<r> MASTER_ADDR=<RANK0_IP> make cluster-run DATA_ROOT=/path/to/3dgs_scenes
-
-# 5. Full reproduction (runs distributed torchrun when NNODES>=2; or single-board AE deterministic audit when NNODES=1)
-NNODES=16 NODE_RANK=<r> MASTER_ADDR=<RANK0_IP> make reproduce DATA_ROOT=/path/to/3dgs_scenes
-# Single-board AE evaluator fallback (for evaluators with 1 Jetson AGX Orin node):
-make reproduce-single-node DATA_ROOT=/path/to/3dgs_scenes
+# 4. Full 16-node paper reproduction suite (E2E, ablation, sensitivity, HD-4K, 1x-8x density, overheads & CSVs)
+NNODES=16 NODE_RANK=<r> MASTER_ADDR=<RANK0_IP> make reproduce DATA_ROOT=$FLOWGS_DATA_ROOT
 ```
 
-## Multi-Node & Heterogeneous Switched-Ethernet Deployment
-
-FlowGS supports arbitrary-$N$ multi-node deployment across homogeneous or heterogeneous Linux/CUDA hosts (mixed ARM64/x86\_64, mixed CUDA architectures) via `benchmarks/validate_multinode_cluster.py` (all-to-all TCP mesh with `(N-1)`-to-1 incast, 4-stage async overlap, binomial-tree sync, and 1-hop 2 KB patch return):
-```bash
-# Option A: Automated SSH launcher across arbitrary N heterogeneous hosts:
-PEERS="<IP0>:29600,<IP1>:29600,..." SSH_HOSTS="<HOST0>,<HOST1>,..." \
-  FLOWGS_DATA_ROOT=$FLOWGS_DATA_ROOT bash scripts/launch_hetero_cluster.sh
-
-# Option B: Manual launch on each rank r in 0..N-1 with identical --peers list:
-python3 benchmarks/validate_multinode_cluster.py \
-  --rank <r> --peers <IP0>:29600,<IP1>:29600,... \
-  --data_root $FLOWGS_DATA_ROOT \
-  --out results/multinode_cluster_validation.json
-```
-
-For pairwise 2-board Jetson LAN calibration and CUDA associative merge precision check:
+To sweep cluster strong scaling across $N \in \{4, 8, 16, 32\}$, pass `NNODES=4|8|16|32` to `make cluster-run` or `make overhead`. For pairwise Ethernet LAN 2 KB FP16 patch transfer and CUDA associative merge verification:
 ```bash
 # Receiver node:
 python3 benchmarks/calib_multinode_net.py --role server --port 29580

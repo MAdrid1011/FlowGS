@@ -1,8 +1,0 @@
-group,x,Med. Latency (ms),Norm. Traffic
-__xlabel__,Depth Stages (W),,
-__caption__,,(b) Garden,
-,1,12.02,1.000
-,2,8.47,1.019
-,3,8.42,1.095
-,4,8.71,1.078
-,6,9.03,1.086
