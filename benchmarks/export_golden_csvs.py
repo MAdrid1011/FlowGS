@@ -2,15 +2,17 @@
 """Export Golden-Ratio CSVs (Figs. 8-12) and print evaluation summary from distributed e2e_and_ablation.json."""
 from __future__ import annotations
 
+import argparse
+import sys
 import csv
 import json
 from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-JSON_PATH = ROOT / "results/e2e_and_ablation.json"
-CSV_DIR = ROOT / "results/csv"
-CSV_DIR.mkdir(parents=True, exist_ok=True)
+sys.path.insert(0, str(ROOT))
+from flowgs.metrics import concurrent_summary
+
 
 SCENES = [
     ("bicycle", "Bicycle"),
@@ -28,22 +30,68 @@ def geomean(vals):
 
 
 def _mrec(v: dict, m_key: str) -> dict:
-    return v["methods"][m_key] if "methods" in v else v[m_key]
+    return v[m_key]
 
 
 def _lat_ms(v: dict, m_key: str) -> float:
     if m_key == "single":
         return float(v["single_orin_ms"])
-    r = _mrec(v, m_key)
-    return float(r["k1"]["total_ms"]) if "k1" in r else float(r["med_ms"])
+    return float(v[m_key]["med_ms"])
 
 
 def _bytes_mb(v: dict, m_key: str) -> float:
     return float(_mrec(v, m_key)["total_bytes_mb"])
 
 
+def export_traces(data, directory):
+    """Check raw timing populations before writing any summary files."""
+    concurrent = [["scene", "method", "partition", "k", "num_batches", "num_requests", "unique_views",
+                   "req_p95_ms", "req_p99_ms", "batch_p95_ms", "batch_p99_ms"]]
+    fields = ["frame_ms", "slowest_rank", "predicted_patch_groups", "candidate_tiles", "n_migrated",
+              "migrated_core_patches", "forecast_bytes", "interval_bytes", "return_bytes",
+              "return_payload_bytes", "total_bytes", "payload_bytes", "route_apply_ms"]
+    trials = [["scene", "view", "method", "trial", "partition", "route_replay", *fields]]
+    for scene, info in data["scenes"].items():
+        reference = None
+        for method, row in info["concurrent"].items():
+            summary = concurrent_summary(row["requests"])
+            for key in concurrent[0][4:]:
+                if not np.isclose(row[key], summary[key], rtol=1e-10, atol=1e-10):
+                    raise ValueError(f"{scene}/{method}: inconsistent {key}")
+            ids = [[r["view_idx"] for r in b] for b in row["requests"]]
+            if row["concurrent_k"] != summary["concurrent_k"] or (reference is not None and reference != ids):
+                raise ValueError(f"{scene}/{method}: mismatched request windows")
+            reference = ids
+            concurrent.append([scene, method, row["partition_policy"], summary["concurrent_k"],
+                               *(summary[k] for k in concurrent[0][4:])])
+        for v in info["views"]:
+            for name, row in v.items():
+                if not isinstance(row, dict) or "trial_audit" not in row:
+                    continue
+                for i, t in enumerate(row["trial_audit"]):
+                    expected = 4096 if row["patch_dtype"] == "torch.float32" else 2048
+                    if (t["return_payload_bytes"] != t["n_migrated"] * expected
+                            or t["frame_ms"] != max(t["rank_ms"])
+                            or (not row["route_replay"] and t["n_migrated"] > t["candidate_tiles"])):
+                        raise ValueError(f"{scene}/{name}: invalid timing or migration audit")
+                    trials.append([scene, v["view_idx"], name, i, row["partition_policy"],
+                                   row["route_replay"], *(t[f] for f in fields)])
+    for name, rows in (("concurrent_latency", concurrent), ("trial_audit", trials)):
+        with (directory / f"{name}.csv").open("w", newline="") as f:
+            csv.writer(f).writerows(rows)
+
+
 def main():
-    data = json.loads(JSON_PATH.read_text())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", type=Path, default=ROOT / "results/e2e_and_ablation.json")
+    parser.add_argument("--csv-dir", type=Path)
+    args = parser.parse_args()
+    data = json.loads(args.input.read_text())
+    if data.get("schema") != "flowgs-distributed-v2" or not data.get("runtime_sha256"):
+        parser.error("Expected a distributed v2 run with raw trials. Legacy summaries cannot be mixed with it.")
+    CSV_DIR = args.csv_dir or args.input.parent / "csv"
+    CSV_DIR.mkdir(parents=True, exist_ok=True)
+    export_traces(data, CSV_DIR)
 
     # 1) Fig. 8(a): Median Throughput (FPS) across 6 scenes + GMean
     methods_8a = [
@@ -104,10 +152,8 @@ def main():
             continue
         vs = data["scenes"][s_key]["views"]
         for m_key, tag, disp in [("retinags", "R", "RetinaGS"), ("grendel_hist", "G", "Grendel-GS"), ("flowgs", "F", "FlowGS")]:
-            fe = float(np.mean([_mrec(v, m_key).get("fe_ms", _mrec(v, m_key).get("k1", {}).get("fe_ms", 0.0)) for v in vs]))
-            pb_cm = float(np.mean([_mrec(v, m_key).get("pb_comm_ms", _mrec(v, m_key).get("k1", {}).get("pb_ms", 0.0) + _mrec(v, m_key).get("k1", {}).get("comm_ms", 0.0)) for v in vs]))
-            be = float(np.mean([_mrec(v, m_key).get("be_ms", _mrec(v, m_key).get("k1", {}).get("be_compute_ms", 0.0)) for v in vs]))
-            mg = float(np.mean([_mrec(v, m_key).get("merge_ms", _mrec(v, m_key).get("k1", {}).get("ctrl_merge_ms", 0.0)) for v in vs]))
+            fe, pb_cm, be, mg = (float(np.mean([v[m_key][k] for v in vs]))
+                                 for k in ("fe_ms", "pb_comm_ms", "be_ms", "merge_ms"))
             for seg_name, seg_val in [("Frontend", fe), ("Pre-blend+Comm", pb_cm), ("Backend", be), ("Sync/Merge", mg)]:
                 rows_9a.append([f"{s_disp}-{tag}", s_disp, tag, "Latency", seg_name, f"{seg_val:.3f}"])
             rows_9b.append([s_disp, disp, f"{float(np.mean([_bytes_mb(v, m_key) for v in vs])):.2f}"])
@@ -118,10 +164,13 @@ def main():
 
     # 4) Fig. 10: Progressive Ablation (P95 Speedup + Norm. Traffic)
     ab_methods = [
-        ("grendel_hist", "Base"),
+        ("grendel", "Count-2D"),
         ("b0_interleave", "+Interl."),
+        ("b0_hybrid2d", "+Hybrid partition"),
         ("m1_amort", "+Hybrid"),
         ("m1_pipe", "+Pipe"),
+        ("m2_skip", "+Skip"),
+        ("m2_agnostic", "Agnostic"),
         ("flowgs", "FlowGS"),
     ]
     rows_10_sp = [["group", "label", "P95 Speedup"]]
@@ -130,10 +179,10 @@ def main():
         if s_key not in data["scenes"]:
             continue
         vs = data["scenes"][s_key]["views"]
-        if not all(("methods" in vs[0] and mk in vs[0]["methods"]) or mk in vs[0] for mk, _ in ab_methods):
+        if not vs or not all(mk in vs[0] for mk, _ in ab_methods):
             continue
-        base_p95 = float(np.percentile([_lat_ms(v, "grendel_hist") for v in vs], 95))
-        base_mb = float(np.mean([_bytes_mb(v, "grendel_hist") for v in vs]))
+        base_p95 = float(np.percentile([_lat_ms(v, "grendel") for v in vs], 95))
+        base_mb = float(np.mean([_bytes_mb(v, "grendel") for v in vs]))
         for mk, disp in ab_methods:
             p95 = float(np.percentile([_lat_ms(v, mk) for v in vs], 95))
             mb = float(np.mean([_bytes_mb(v, mk) for v in vs]))
@@ -155,14 +204,12 @@ def main():
         if s_key not in data["scenes"]:
             continue
         vs = data["scenes"][s_key]["views"]
-        fg_psnr = float(np.mean([_mrec(v, "flowgs").get("psnr_gt", 0.0) for v in vs]))
-        fg_ref = float(np.mean([_mrec(v, "flowgs").get("psnr_vs_ref", 0.0) for v in vs]))
-        fp32_psnr = float(np.mean([
-            _mrec(v, "flowgs_fp32_patch").get("psnr_gt", fg_psnr)
-            if ("flowgs_fp32_patch" in v or ("methods" in v and "flowgs_fp32_patch" in v["methods"]))
-            else fg_psnr
-            for v in vs
-        ]))
+        if not vs or not all(v["flowgs"]["overselection_audited"] and "flowgs_fp32_patch" in v
+                             and "psnr_gt" in v["flowgs"] and "psnr_gt" in v["flowgs_fp32_patch"] for v in vs):
+            continue
+        fg_psnr = float(np.mean([v["flowgs"]["psnr_gt"] for v in vs]))
+        fg_ref = float(np.mean([v["flowgs"]["psnr_vs_ref"] for v in vs]))
+        fp32_psnr = float(np.mean([v["flowgs_fp32_patch"]["psnr_gt"] for v in vs]))
         fb_sum = sum(_mrec(v, "flowgs").get("fallback_isect_count", 0) for v in vs)
         cand_sum = max(1, sum(_mrec(v, "flowgs").get("patch_cand_isect_count", 0) for v in vs))
         ov_sum = sum(_mrec(v, "flowgs").get("overselect_groups", 0) for v in vs)
@@ -174,6 +221,8 @@ def main():
         ])
     with open(CSV_DIR / "table2_error_decomp_audit.csv", "w", newline="") as f:
         csv.writer(f).writerows(rows_audit)
+    (CSV_DIR / "source.json").write_text(json.dumps(
+        {key: data[key] for key in ("schema", "runtime_sha256", "world_size", "config")}, indent=2))
     print(f"[DONE] Exported paper CSV summaries & audits to {CSV_DIR}")
 
 

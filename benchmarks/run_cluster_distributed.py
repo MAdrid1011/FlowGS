@@ -30,10 +30,10 @@ True asynchronous multi-node execution semantics (zero synthetic placeholders, z
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import json
 import math
 import os
-import struct
 import sys
 import time
 from pathlib import Path
@@ -41,7 +41,6 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.distributed as dist
-import gsplat
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
@@ -66,6 +65,8 @@ from flowgs.amortized_selector import (
     extract_candidate_depth_intervals,
     compute_global_excl_bounds,
 )
+from flowgs.metrics import concurrent_summary
+from flowgs.routing import predict_far_counts, attach_far_counts, split_far_counts
 from flowgs.stage_pipeline import make_cam_params_tensor, expand_retinags_intersections
 from flowgs.transmittance_sched import (
     hybrid_2d_base_partition,
@@ -99,6 +100,10 @@ def init_distributed():
     return rank, world_size
 
 
+def stream_context(stream):
+    return nullcontext() if stream is None else torch.cuda.stream(stream)
+
+
 def start_all_to_all_async(send_bufs: list[torch.Tensor], world_size: int):
     """Launch non-blocking variable-sized uint8 All-to-All over Ethernet; returns (work, out_flat, recv_lens)."""
     send_lens = torch.tensor([b.numel() for b in send_bufs], dtype=torch.int64)
@@ -117,8 +122,11 @@ def start_all_to_all_async(send_bufs: list[torch.Tensor], world_size: int):
 
 
 def run_local_frontend(means, quats, scales, sh, sh_deg, cam, target_w):
+    import gsplat
     vm, Kmat, W, H = cam_to_viewmat_K(cam, target_w=target_w)
     tw, th_n = (W + 15) // 16, (H + 15) // 16
+    if tw > 256 or th_n > 256 or tw * th_n > 65535:
+        raise ValueError("Tile grid exceeds the uint8 bbox or uint16 route format")
     ntiles = tw * th_n
     radii, means2d, depths, conics, _ = gsplat.fully_fused_projection(
         means, None, quats, scales, vm[None], Kmat[None], W, H, packed=False
@@ -173,11 +181,13 @@ def pack_splat_stream_pinned(
     fallback splats (exact single tile, bypass M_patch without leaking into dense-core patch tiles).
     """
     dev = fid_w.device
-    rem_s = is_remote & (~icp)
-    if not bool(rem_s.any().item()):
-        return [torch.empty(0, dtype=torch.uint8) for _ in range(N)], 0
+    if dev.type == "cuda":
+        stream_comm.wait_stream(torch.cuda.current_stream(dev))
+    with stream_context(stream_comm):
+        rem_s = is_remote & (~icp)
+        if not bool(rem_s.any().item()):
+            return [torch.empty(0, dtype=torch.uint8) for _ in range(N)], 0
 
-    with torch.cuda.stream(stream_comm):
         rfid = fid_w[rem_s].long()
         rit = it_w[rem_s].long()
         rsh = gsh_w[rem_s].long()
@@ -243,11 +253,12 @@ def pack_splat_stream_pinned(
         n_tot = int(all_recs.shape[0])
         recs_u8_gpu = all_recs[dst_ord].contiguous().view(torch.uint8).reshape(n_tot, SPLAT_WIRE_BYTES)
         # Asynchronous D2H into pinned host buffer on `stream_comm`
-        pinned = torch.empty((n_tot, SPLAT_WIRE_BYTES), dtype=torch.uint8, pin_memory=True)
+        pinned = torch.empty((n_tot, SPLAT_WIRE_BYTES), dtype=torch.uint8, pin_memory=dev.type == "cuda")
         pinned.copy_(recs_u8_gpu, non_blocking=True)
         dst_cnts = torch.bincount(all_dsts, minlength=N).cpu().numpy()
 
-    stream_comm.synchronize()
+    if stream_comm is not None:
+        stream_comm.synchronize()
     send_bufs: list[torch.Tensor] = []
     wire_bytes = 0
     off_s = 0
@@ -274,15 +285,16 @@ def pack_patch_stream_pinned(
     stream_pb: torch.cuda.Stream,
 ) -> tuple[list[torch.Tensor], int]:
     """Pack remote FP16/FP32 patches onto pinned host buffers asynchronously on `stream_pb`."""
-    if p_tids.numel() == 0 or not bool(p_tx_mask.any().item()):
-        return [torch.empty(0, dtype=torch.uint8) for _ in range(N)], 0
+    with stream_context(stream_pb):
+        if p_tids.numel() == 0 or not bool(p_tx_mask.any().item()):
+            return [torch.empty(0, dtype=torch.uint8) for _ in range(N)], 0
 
     dev = p_tids.device
     elem_bytes = 4 if p_rgba.dtype == torch.float32 else 2
     p_data_bytes = 256 * 4 * elem_bytes
     rec_bytes = PATCH_HDR_BYTES + p_data_bytes
 
-    with torch.cuda.stream(stream_pb):
+    with stream_context(stream_pb):
         tx_idx = torch.where(p_tx_mask)[0]
         pt_tx = p_tids[tx_idx]
         pd_tx = p_deps[tx_idx]
@@ -302,11 +314,12 @@ def pack_patch_stream_pinned(
             ],
             dim=1,
         ).contiguous()
-        pinned = torch.empty((n_tx, rec_bytes), dtype=torch.uint8, pin_memory=True)
+        pinned = torch.empty((n_tx, rec_bytes), dtype=torch.uint8, pin_memory=dev.type == "cuda")
         pinned.copy_(packed_gpu, non_blocking=True)
         p_cnts = torch.bincount(p_dst, minlength=N).cpu().numpy()
 
-    stream_pb.synchronize()
+    if stream_pb is not None:
+        stream_pb.synchronize()
     send_bufs: list[torch.Tensor] = []
     wire_bytes = 0
     off_p = 0
@@ -335,7 +348,7 @@ def unpack_splats_gpu(recv_flat: torch.Tensor, dev: torch.device, stream: torch.
             torch.empty(0, dtype=torch.int32, device=dev),
         )
     ns = n_bytes // SPLAT_WIRE_BYTES
-    with torch.cuda.stream(stream):
+    with stream_context(stream):
         s_gpu = recv_flat.view(torch.float32).reshape(ns, 12).to(dev, non_blocking=True)
         return (
             s_gpu[:, 0:2].contiguous(),
@@ -361,7 +374,7 @@ def unpack_patches_gpu(recv_flat: torch.Tensor, dev: torch.device, patch_dtype: 
             torch.empty((0, 256, 4), dtype=patch_dtype, device=dev),
         )
     np_cnt = n_bytes // rec_bytes
-    with torch.cuda.stream(stream):
+    with stream_context(stream):
         raw_gpu = recv_flat.reshape(np_cnt, rec_bytes).to(dev, non_blocking=True)
         hdr_gpu = raw_gpu[:, :PATCH_HDR_BYTES].contiguous().view(torch.int32)
         dat_gpu = raw_gpu[:, PATCH_HDR_BYTES:].contiguous().view(patch_dtype).reshape(np_cnt, 256, 4)
@@ -565,19 +578,21 @@ def pack_stage0_sync_compact(
     offload_frac: float,
     beta: float,
     gamma: float,
+    rx_splats: np.ndarray | None = None,
+    patch_first: bool = True,
 ) -> torch.Tensor:
     """
     Pack Sec. 5.2 exact compact Stage-0 control payload (`ceil(ntiles/8) + 8*N + 4*k_budget` bytes,
     ~3.2 KB on Full-HD Bicycle) into a single uint8/int32-aligned buffer for one hidden non-blocking
     `dist.all_reduce(SUM, async_op=True)` overlapped with Stage 1:
       - `[0 : skip_bytes]`: 1-bit per-tile skip bitmap (`T_max <= 1e-4`), set exclusively by tile's home rank.
-      - `[skip_bytes : skip_bytes + 8*N]`: per-node `(pred_gpu_ms, rem_rx_ms)` float32 summary (8 B/node).
+      - `[skip_bytes : skip_bytes + 8*N]`: per-node `(pred_gpu_us, rem_rx_us)` int32 microseconds (8 B/node).
       - `[skip_bytes + 8*N : total]`: per-rank top patch-bearing straggler tile descriptors
-        `(tile_id: u16, gpu_us_q16: u16)` (4 B/candidate, total `k_budget` slots partitioned across N ranks).
+        `(tile_id + 1: u16, patch flag + cost_us: u16)` (4 B/candidate, total `k_budget` slots partitioned across N ranks).
     """
     skip_bytes = math.ceil(ntiles / 8.0)
-    k_budget = max(N, int(round(ntiles * offload_frac)))
-    k_per_rank = max(1, math.ceil(k_budget / float(N)))
+    k_budget = int(round(ntiles * offload_frac))
+    k_per_rank = math.ceil(k_budget / float(N))
     k_slots = k_per_rank * N
 
     # 1) Exact 1-bit skip bitmap for rank's owned home tiles
@@ -596,7 +611,10 @@ def pack_stage0_sync_compact(
     ms_per_cyc = (t_rast_w0_ms / max(my_cyc_sum, 1.0)) if my_cyc_sum > 0.0 else 1e-7
     pred_gpu_ms = pred_cyc_loc * ms_per_cyc
     eff_bytes_per_ms = (eff_bw_gbps * 1e9 / 8.0) / 1e3
-    rem_rx_ms = (rem_s_est * 48.0 + rem_p_est * 2048.0) / max(eff_bytes_per_ms, 1.0)
+    received_s = rem_s_est if rx_splats is None else rx_splats
+    rem_rx_ms = (received_s * 48.0 + rem_p_est * 2060.0) / max(eff_bytes_per_ms, 1.0)
+    if not patch_first:
+        rem_rx_ms.fill(0)  # the agnostic control ranks and balances GPU work alone
     # Zero out dead tiles
     alive_my = my_tiles[w0_tmax_loc[my_tiles] > 1e-4]
 
@@ -607,25 +625,24 @@ def pack_stage0_sync_compact(
     # 3) Top-k_per_rank straggler candidate records (4 B each: tile_id u16 + joint_cost_us u16)
     #    Use int32 tensor so dist.all_reduce(SUM) aggregates non-overlapping per-rank slots losslessly.
     cand_u16 = np.zeros((k_slots, 2), dtype=np.uint16)
-    if len(alive_my) > 0:
+    if k_per_rank and len(alive_my) > 0:
         joint_ms = pred_gpu_ms[alive_my] + rem_rx_ms[alive_my]
-        # Prefer patch-bearing tiles (flag bit 15 of tile_id/cost or sort by Patch-First score)
+        # Only advertise real far work. The agnostic control ignores patch flags.
         has_p = rem_p_est[alive_my] > 0
-        pf_score = joint_ms * np.where(has_p, 4.0, 1.0)
-        top_ord = np.argsort(-pf_score)[:k_per_rank]
+        eligible = np.flatnonzero(has_p if patch_first else (pred_gpu_ms[alive_my] > 0))
+        cost = joint_ms if patch_first else pred_gpu_ms[alive_my]
+        top_ord = eligible[np.argsort(-cost[eligible], kind="stable")[:k_per_rank]]
         slot0 = rank * k_per_rank
         for j, idx_m in enumerate(top_ord):
             tid = int(alive_my[idx_m])
             # Pack (tile_id + 1) in [0] so 0 means empty; pack joint_us (clamped 1..32767) | (has_p << 15) in [1]
-            q_us = int(np.clip(round(joint_ms[idx_m] * 100.0), 1, 32767))  # 10 us resolution up to 327.67 ms
+            q_us = int(np.clip(round(joint_ms[idx_m] * 1000.0), 1, 32767))  # 1 us resolution up to 32.767 ms
             if has_p[idx_m]:
                 q_us |= 0x8000
             cand_u16[slot0 + j, 0] = np.uint16(tid + 1)
             cand_u16[slot0 + j, 1] = np.uint16(q_us)
 
-    # Pack into flat int64-safe / float32-exact collective tensor:
-    # We keep skip_u8 (int32 sum), node_pair (float32 sum), cand_u16 (int32 sum) in one compact 1D float32/int32 buffer.
-    # For exact single-call all_reduce(SUM) without float/int mixing, quantize node_pair to 1-us int32!
+    # Disjoint skip bits and candidate slots share a single int32 SUM with node loads in microseconds.
     skip_pad = ((skip_bytes + 3) // 4) * 4
     skip_i32 = np.zeros(skip_pad // 4, dtype=np.int32)
     skip_i32.view(np.uint8)[:skip_bytes] = skip_u8
@@ -641,13 +658,15 @@ def unpack_stage0_sync_compact(
     ntiles: int,
     own_base_np: np.ndarray,
     offload_frac: float,
+    *,
+    candidate_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Unpack the global 3.2 KB compact Stage-0 sync buffer into skip_bitmap and per-tile ms/patch arrays."""
     skip_bytes = math.ceil(ntiles / 8.0)
     skip_pad = ((skip_bytes + 3) // 4) * 4
     n_skip_i32 = skip_pad // 4
-    k_budget = max(N, int(round(ntiles * offload_frac)))
-    k_per_rank = max(1, math.ceil(k_budget / float(N)))
+    k_budget = int(round(ntiles * offload_frac))
+    k_per_rank = math.ceil(k_budget / float(N))
     k_slots = k_per_rank * N
 
     arr = sync_i32.numpy()
@@ -675,7 +694,7 @@ def unpack_stage0_sync_compact(
         tid = tid_p1 - 1
         raw_q = int(cand_u16[slot, 1])
         has_p = (raw_q & 0x8000) != 0
-        joint_ms = (raw_q & 0x7FFF) / 100.0
+        joint_ms = (raw_q & 0x7FFF) / 1000.0
         r_own = int(own_base_np[tid])
         tot_r = max(node_gpu_ms[r_own] + node_rx_ms[r_own], 1e-6)
         rx_frac = node_rx_ms[r_own] / tot_r
@@ -693,6 +712,8 @@ def unpack_stage0_sync_compact(
         if len(other) > 0:
             pred_gpu_ms[other] = rem_g / len(other)
             rem_rx_ms[other] = rem_x / len(other)
+    if candidate_mask is not None:
+        candidate_mask[:] = cand_tiles_set
     return skip_bm, pred_gpu_ms, rem_rx_ms, rem_patch_cnt, node_gpu_ms + node_rx_ms
 
 
@@ -706,6 +727,7 @@ def expand_remote_splats_with_dedup(
     M: int,
     patch_mask_u8: torch.Tensor | None,
     splat_id_offset: int,
+    alive_mask: torch.Tensor | None = None,
 ):
     """Expand unpacked remote splat bounding boxes onto owned tiles and apply true 1-bit `M_patch[tau, m]` dedup."""
     dev = rem_bbox.device
@@ -734,23 +756,126 @@ def expand_remote_splats_with_dedup(
         tiles = tiles[keep]
         rep_s = rep_s[keep]
         own_ok = (cur_owner[tiles] == rank)
+        if alive_mask is not None:
+            own_ok &= alive_mask[tiles]
         tiles = tiles[own_ok]
         rep_s = rep_s[own_ok]
     else:
         return torch.empty(0, dtype=torch.long, device=dev), torch.empty(0, dtype=torch.int32, device=dev)
 
-    if tiles.numel() > 0 and patch_mask_u8 is not None:
-        s64 = rem_sh_fb[rep_s].to(torch.int64) & 0xFFFFFFFF
-        sh_id = (s64 & 0x7FFFFFFF).clamp(0, max(0, M - 1))
-        is_fb = (s64 >> 31) != 0
-        bit_set = ((patch_mask_u8[tiles, sh_id >> 3] >> (sh_id & 7)) & 1) != 0
-        masked = bit_set & (~is_fb)
-        surv = ~masked
-        tiles = tiles[surv]
-        rep_s = rep_s[surv]
+    # Every candidate (stage, shard, tile) is represented exclusively by
+    # core patches and/or exact fallback records. Even an all-fallback group
+    # must suppress a normal bbox crossing its tile. Recover the tag from the
+    # exact records themselves so no side channel or Gaussian ID is needed.
+    fb = rem_sh_fb < 0
+    if bool(fb.any().item()):
+        fb_tiles = ((b64[fb] >> 16) & 255) * tw + (b64[fb] & 255)
+        fb_mask = build_bitpacked_patch_mask(fb_tiles, rem_sh_fb[fb] & 0x7fffffff, ntiles, M, dev)
+        patch_mask_u8 = fb_mask if patch_mask_u8 is None else (patch_mask_u8 | fb_mask)
+    if patch_mask_u8 is not None:
+        sh_id = rem_sh_fb[rep_s].long() & 0x7fffffff
+        masked = ((patch_mask_u8[tiles, sh_id >> 3] >> (sh_id & 7)) & 1) != 0
+        keep = fb[rep_s] | ~masked
+        tiles, rep_s = tiles[keep], rep_s[keep]
 
     toks = (rep_s + splat_id_offset).to(torch.int32)
     return tiles, toks
+
+
+def start_stage0_splats(buffers, counts, owners, rank):
+    """Attach predictions only for offload runs. No extra collective."""
+    sent = 0
+    if counts is not None:
+        buffers, sent = attach_far_counts(buffers, counts, owners, rank)
+    work, recv, lengths = start_all_to_all_async(buffers, len(buffers))
+    return work, recv, lengths, sent
+
+
+def launch_route(rank, N, owners, tmax, cyc, tokens, far_work, raster_ms, bw_gbps,
+                 fraction, beta, gamma, patch_first=True):
+    """All ranks send disjoint home-tile slots. A skip-only run needs no predictions."""
+    n = len(owners)
+    if far_work is None:
+        far_work = (np.zeros(n),) * 3
+    splats, patches, rx_splats = far_work
+    packet = pack_stage0_sync_compact(
+        rank, N, n, owners, tmax.cpu().numpy().astype(np.float64),
+        cyc.cpu().numpy().astype(np.float64), tokens.cpu().numpy().astype(np.float64),
+        splats, patches, t_rast_w0_ms=max(0.05, raster_ms), eff_bw_gbps=bw_gbps * 0.865,
+        offload_frac=fraction, beta=beta, gamma=gamma, rx_splats=rx_splats, patch_first=patch_first,
+    )
+    work = dist.all_reduce(packet, op=dist.ReduceOp.SUM, async_op=True)
+    return work, packet
+
+
+def resolve_route(packet, owners, N, fraction, patch_first, gamma, bw_gbps):
+    advertised = np.zeros(len(owners), dtype=bool)
+    skip, gpu, rx, patches, _ = unpack_stage0_sync_compact(
+        packet, N, len(owners), owners, fraction, candidate_mask=advertised,
+    )
+    far, moved, n, _ = schedule_far_offload(
+        owners, np.zeros(len(owners)), gpu * 1e6, patches, rem_rx_ms=rx,
+        pred_rem_gpu_ms=gpu, num_nodes=N, offload_frac=fraction, patch_first=patch_first,
+        gamma=gamma, candidate_mask=advertised, return_patch_ms=2052 * 8 / (bw_gbps * 0.865e6),
+    )
+    return skip, far, moved, n, int(advertised.sum())
+
+
+def tile_pixels(ids, tw, device):
+    # cam_to_viewmat_K aligns both dimensions to 16.
+    t = torch.as_tensor(ids, device=device, dtype=torch.long)[:, None]
+    p = torch.arange(256, device=device)
+    return (t // tw) * 16 + p // 16, (t % tw) * 16 + p % 16
+
+
+def reset_helpers(state, tw, owners, far, rank, stream):
+    ids = np.flatnonzero((far == rank) & (owners != rank))
+    if ids.size:
+        with stream_context(stream):
+            y, x = tile_pixels(ids, tw, state.device)
+            state[y, x, :3] = 0
+            state[y, x, 3] = 1
+
+
+def return_far_tiles(ext, state, rgb, tw, owners, far, rank, N, dtype, stream):
+    """One return per migrated tile. Verify source, destination, ordering and precision."""
+    h, w = state.shape[:2]
+    data_bytes = 1024 * dtype.itemsize
+    moved = owners != far
+    send = []
+    payload = 0
+    with stream_context(stream):
+        for dst in range(N):
+            ids = np.flatnonzero(moved & (far == rank) & (owners == dst)).astype(np.int32)
+            if not ids.size:
+                send.append(torch.empty(0, dtype=torch.uint8))
+                continue
+            y, x = tile_pixels(ids, tw, state.device)
+            rgba = state[y, x].to(dtype).contiguous().cpu().view(torch.uint8).flatten()
+            header = torch.from_numpy(np.r_[np.int32(ids.size), ids].astype(np.int32)).view(torch.uint8)
+            send.append(torch.cat((header, rgba)))
+            payload += rgba.numel()
+    work, recv, lengths = start_all_to_all_async(send, N)
+    work.wait()
+    ids_all, data_all = [], []
+    for src, chunk in enumerate(recv.split(lengths)):
+        expected = np.flatnonzero(moved & (owners == rank) & (far == src))
+        count = expected.size
+        if not count and not chunk.numel():
+            continue
+        header_bytes = 4 + count * RET_PATCH_HDR_BYTES
+        if not count or chunk.numel() != header_bytes + count * data_bytes:
+            raise RuntimeError("Missing or unexpected far-tile payload")
+        header = chunk[:header_bytes].view(torch.int32)
+        if int(header[0]) != count or not np.array_equal(header[1:].numpy(), expected):
+            raise RuntimeError("Invalid far-tile return IDs")
+        ids_all.append(header[1:])
+        data_all.append(chunk[header_bytes:].view(dtype).reshape(count, 256, 4))
+    if ids_all:
+        with stream_context(stream):
+            ext.launch_associative_merge(h, w, tw, torch.cat(ids_all).to(state.device),
+                                         torch.cat(data_all).to(state.device), state, rgb)
+    return sum(x.numel() for x in send), payload
 
 
 def benchmark_distributed_view(
@@ -790,6 +915,8 @@ def benchmark_distributed_view(
     lpips_eval: LPIPSEvaluator | None = None,
     bw_gbps: float = 10.0,
     audit_overselection: bool = False,
+    capture_route: dict | None = None,
+    replay_route: dict | None = None,
 ):
     """
     Execute real N-node asynchronous distributed rendering with dual CUDA streams, pinned host buffers,
@@ -800,6 +927,9 @@ def benchmark_distributed_view(
     stream_pb = torch.cuda.Stream(device=dev)
     stream_rast = torch.cuda.Stream(device=dev)
 
+    enable_offload = enable_offload and W_stages > 1 and offload_frac > 0
+    fraction = offload_frac if enable_offload else 0.0
+    trial_audit = []
     times_ms = []
     fe_ms_list, pb_comm_ms_list, rast_ms_list, merge_ms_list = [], [], [], []
     bytes_mb_last = 0.0
@@ -858,7 +988,7 @@ def benchmark_distributed_view(
 
         agg_vec = torch.cat([base_w_loc, z_hist_loc], dim=0)
         dist.all_reduce(agg_vec, op=dist.ReduceOp.SUM)
-        # Ring all-reduce sent wire bytes per rank: 2 * (N - 1) / N * sizeof(agg_vec)
+        # Ring estimate per rank for the base partition and depth histogram
         agg_wire_b = int(round(2.0 * (N - 1) / max(1, N) * agg_vec.numel() * 4))
         tc_global = agg_vec[:ntiles].numpy().astype(np.float64)
         z_hist_global = agg_vec[ntiles:].numpy().astype(np.float64)
@@ -910,7 +1040,7 @@ def benchmark_distributed_view(
         # 2) Asynchronous Depth-Staged Pipeline (dual CUDA streams + non-blocking all_to_all + hidden Stage-0 sync)
         state_rgba = torch.zeros((H, W, 4), dtype=torch.float32, device=dev)
         out_rgb = torch.zeros((H, W, 3), dtype=torch.float32, device=dev)
-        # total_tx_bytes = exact sent wire bytes (all payloads + headers + owner-routed intervals + ring collectives)
+        # Count serialized records and split sizes. All-reduce traffic uses a ring estimate.
         total_tx_bytes = agg_wire_b
         payload_tx_bytes = 0
         far_start_stage = 2 if W_stages >= 3 else 1
@@ -933,49 +1063,37 @@ def benchmark_distributed_view(
         tot_rem_grp_acc = 0
         ov_excess_b_acc = 0.0
 
+        forecast_bytes = interval_bytes = return_bytes = 0
+        interval_waits = []
+        n_advertised = n_predicted = n_actual_moved_patches = 0
+        skip_bm = np.zeros(ntiles, dtype=bool)
+        far_work = None
         t_pb_comm_acc = 0.0
         t_rast_acc = 0.0
 
         for w in range(W_stages):
             # Complete hidden compact 3.2 KB Stage-0 sync just before entering Far Stage (w == far_start_stage)
-            if w == far_start_stage and sync_work is not None:
+            if w == far_start_stage and (sync_work is not None or replay_route is not None):
                 t_sw0 = time.perf_counter()
-                sync_work.wait()
-                sync_wait_ms_acc += (time.perf_counter() - t_sw0) * 1000.0
-                skip_bm, pred_gpu_ms, rem_rx_ms, rem_p_np, _ = unpack_stage0_sync_compact(
-                    sync_buf_cpu, N, ntiles, own_base_np, offload_frac,
-                )
-                sync_work = None
-
+                if replay_route is None:
+                    sync_work.wait()
+                    skip_bm, own_far_np, moved_mask, n_migrated, n_advertised = resolve_route(
+                        sync_buf_cpu, own_base_np, N, fraction, patch_first, gamma, bw_gbps,
+                    )
+                    sync_work = None
+                else:
+                    if not np.array_equal(own_base_np, replay_route["base"]):
+                        raise ValueError("Precision replay requires identical home tiles")
+                    skip_bm, own_far_np = replay_route["skip"], replay_route["far"]
+                    moved_mask = own_far_np != own_base_np
+                    n_migrated = int(moved_mask.sum())
                 if enable_skip:
                     dead_pct = float(skip_bm.mean() * 100.0)
                     alive_mask_gpu = torch.from_numpy(~skip_bm).to(dev)
-                if enable_offload:
-                    # Sec. 5.2 joint receive-and-compute slack guard (`use_ms=True` via rem_rx_ms + pred_rem_gpu_ms)
-                    own_far_np, moved_mask, n_migrated, sync_b = schedule_far_offload(
-                        own_base_np,
-                        np.zeros(ntiles, dtype=np.float64),
-                        pred_gpu_ms * 1e6,
-                        rem_p_np,
-                        rem_rx_ms=rem_rx_ms,
-                        pred_rem_gpu_ms=pred_gpu_ms,
-                        num_nodes=N,
-                        offload_frac=offload_frac,
-                        patch_first=patch_first,
-                        gamma=gamma,
-                    )
-                    # Ring all-reduce sent wire bytes per rank for compact 3.2 KB Stage-0 control packet
-                    total_tx_bytes += int(round(2.0 * (N - 1) / max(1, N) * sync_payload_bytes_last))
+                if n_migrated:
                     tile_owner_cur = torch.from_numpy(own_far_np).to(dev).long()
-                    helper_tiles = np.where(moved_mask & (own_far_np == rank) & (own_base_np != rank))[0]
-                    if len(helper_tiles) > 0:
-                        stream_rast.synchronize()
-                        for ht in helper_tiles:
-                            ty_h, tx_h = divmod(int(ht), tw)
-                            y0, y1 = ty_h * 16, min(H, (ty_h + 1) * 16)
-                            x0, x1 = tx_h * 16, min(W, (tx_h + 1) * 16)
-                            state_rgba[y0:y1, x0:x1, :3] = 0.0
-                            state_rgba[y0:y1, x0:x1, 3] = 1.0
+                    reset_helpers(state_rgba, tw, own_base_np, own_far_np, rank, stream_rast)
+                sync_wait_ms_acc += (time.perf_counter() - t_sw0) * 1000.0
 
             t_s0 = time.perf_counter()
             mw = (isect_stage == w) & alive_mask_gpu[itiles]
@@ -983,21 +1101,26 @@ def benchmark_distributed_view(
             it_w = itiles[mw]
             gsh_w = g_sh[mw]
 
+            # Keep the base representation when rerouting. A source that becomes
+            # the helper can consume its own patch. Home splats now travel to it.
             # Owner-routed 1-copy cross-rank [z_L, z_U] interval sync (zero N-1 broadcast replication!)
             precomp_bounds = None
             if mode == "amortized":
                 l_gt, l_gsh, l_zL, l_zU = extract_candidate_depth_intervals(
-                    fid_w, it_w, gsh_w, shard_to_node, tile_owner_cur, pv["dep"],
+                    fid_w, it_w, gsh_w, shard_to_node, tile_owner_base, pv["dep"],
                     ntiles=ntiles, num_nodes=N, mode=mode,
                     m2d=pv["m2d"], radii=pv["radii"], tw=tw, th=th_n,
                 )
+                iv_start = time.perf_counter()
                 precomp_bounds, iv_wire_b = sync_candidate_intervals_owner_routed(
                     l_gt, l_gsh, l_zL, l_zU, tile_owner_cur, bsp_rank, ntiles, rank, N, dev,
                 )
+                interval_waits.append((time.perf_counter() - iv_start) * 1000.0)
+                interval_bytes += iv_wire_b
                 total_tx_bytes += iv_wire_b
 
             sel = select_hybrid_representation(
-                fid_w, it_w, gsh_w, shard_to_node, tile_owner_cur,
+                fid_w, it_w, gsh_w, shard_to_node, tile_owner_base,
                 ntiles=ntiles, num_nodes=N, mode=mode,
                 use_interval_split=(mode == "amortized"),
                 patch_include_local=(rc_dict is not None),
@@ -1005,6 +1128,7 @@ def benchmark_distributed_view(
                 m2d=pv["m2d"], radii=pv["radii"], tw=tw, th=th_n,
                 precomputed_excl_bounds=precomp_bounds,
                 audit_overselection=(audit_overselection and t_idx == trials),
+                audit_tile_owner=tile_owner_cur,
             )
             if t_idx == trials:
                 fb_isect_acc += int(sel["fallback_isect_count"])
@@ -1019,16 +1143,23 @@ def benchmark_distributed_view(
             # (1) Launch non-blocking Stage-w splat stream S_w on `stream_comm` FIRST so Ethernet
             #     transfer overlaps with GPU pre-blending of P_w on `stream_pb`!
             s_send_bufs, s_wire_b = pack_splat_stream_pinned(
-                N, rank, tw, fid_w, it_w, gsh_w, icp, sel["is_remote"], is_fb,
+                N, rank, tw, fid_w, it_w, gsh_w, icp, tile_owner_cur[it_w] != rank, is_fb,
                 tile_owner_cur, pv["m2d"], pv["con"], pv["col"], local_opacities, pv["dep"],
                 stream_comm,
             )
             total_tx_bytes += s_wire_b
             payload_tx_bytes += s_wire_b
-            s_work, s_recv_flat, _ = start_all_to_all_async(s_send_bufs, N)
+            counts = None
+            if w == 0 and W_stages > 1 and enable_offload and replay_route is None:
+                counts = predict_far_counts(fid, itiles, g_sh, isect_stage, shard_to_node,
+                                            tile_owner_base, pv, N, far_start_stage, W_stages, mode)
+            s_work, s_recv_flat, s_lens, f_bytes = start_stage0_splats(s_send_bufs, counts, own_base_np, rank)
+            forecast_bytes += f_bytes
+            total_tx_bytes += f_bytes
 
             # (2) Concurrently pre-blend Stage-w dense cores P_w on `stream_pb`
-            with torch.cuda.stream(stream_pb):
+            stream_pb.wait_stream(torch.cuda.current_stream(dev))
+            with stream_context(stream_pb):
                 if core_idx.numel() > 0:
                     uniq_g, cpid = torch.unique(sel["patch_group_ids"][core_idx], return_inverse=True)
                     n_p = int(uniq_g.numel())
@@ -1087,9 +1218,14 @@ def benchmark_distributed_view(
             # Wait for S_w and P_w transfers and unpack onto GPU on `stream_rast`
             s_work.wait()
             p_work.wait()
+            if counts is not None:
+                s_recv_flat, far_work = split_far_counts(s_recv_flat, s_lens, counts, own_base_np, rank)
+                n_predicted = int(far_work[1].sum())
             t_s1 = time.perf_counter()
             t_pb_comm_acc += (t_s1 - t_s0) * 1000.0
 
+            stream_rast.wait_stream(stream_pb)
+            stream_rast.wait_stream(torch.cuda.current_stream(dev))
             with torch.cuda.stream(stream_rast):
                 rem_m2d, rem_con, rem_col, rem_opac, rem_dep, rem_bbox, rem_sh_fb = unpack_splats_gpu(
                     s_recv_flat, dev, stream_rast,
@@ -1109,7 +1245,7 @@ def benchmark_distributed_view(
 
                 # Receiver-side true 1-bit bit-packed deduplication mask M_patch[tau, m] (`ceil(M/8)` B/tile)
                 patch_mask = None
-                if all_ptids.numel() > 0 and mode == "amortized":
+                if all_ptids.numel() > 0 and mode in ("amortized", "raw_count"):
                     patch_mask = build_bitpacked_patch_mask(all_ptids, all_pshs, ntiles, M, dev)
 
                 n_loc_g = local_means.shape[0]
@@ -1126,12 +1262,14 @@ def benchmark_distributed_view(
                 loc_s_tiles = it_w[loc_s_mask].long()
                 loc_s_toks = fid_w[loc_s_mask].to(torch.int32)
                 rem_s_tiles, rem_s_toks = expand_remote_splats_with_dedup(
-                    rem_bbox, rem_sh_fb, tile_owner_cur, rank, tw, ntiles, M, patch_mask, n_loc_g,
+                    rem_bbox, rem_sh_fb, tile_owner_cur, rank, tw, ntiles, M, patch_mask, n_loc_g, alive_mask_gpu,
                 )
                 s_tiles = torch.cat([loc_s_tiles, rem_s_tiles], dim=0)
                 s_toks = torch.cat([loc_s_toks, rem_s_toks], dim=0)
                 s_deps = u_dep[s_toks.long()] if s_toks.numel() > 0 else torch.empty(0, dtype=torch.float32, device=dev)
 
+                if n_migrated and all_ptids.numel():
+                    n_actual_moved_patches += int((tile_owner_base[all_ptids.long()] != rank).sum().item())
                 n_all_p = int(all_ptids.numel())
                 if n_all_p > 0:
                     p_toks = (torch.arange(n_all_p, dtype=torch.int64, device=dev) | 0x80000000).to(torch.int32)
@@ -1177,113 +1315,69 @@ def benchmark_distributed_view(
                 t_rast_w0_ms = max(0.05, t_rast_stage_ms)
 
             # Launch NON-BLOCKING compact 3.2 KB single-round Stage-0 route sync hidden behind Stage 1 (w == 1)!
-            if w == 0 and W_stages > 1 and (enable_skip or enable_offload):
-                loc_tmax_np = t_tmax.cpu().numpy().astype(np.float64)
-                loc_cyc_np = t_cyc.float().cpu().numpy().astype(np.float64)
-                loc_tok_np = tcnt.float().cpu().numpy().astype(np.float64)
-
-                # Estimate home tiles' remaining far-stage splat & patch counts from spatially interleaved 1/N shards
-                far_m = (isect_stage >= far_start_stage)
-                if bool(far_m.any().item()):
-                    sel_f = select_hybrid_representation(
-                        fid[far_m], itiles[far_m], g_sh[far_m], shard_to_node, tile_owner_base,
-                        ntiles=ntiles, num_nodes=N, mode=mode, use_interval_split=False,
-                        depths=pv["dep"], bsp_rank=bsp_rank,
-                        m2d=pv["m2d"], radii=pv["radii"], tw=tw, th=th_n,
-                    )
-                    icp_f = sel_f["isect_in_core_patch"]
-                    rs_est = torch.bincount(itiles[far_m][~icp_f], minlength=ntiles).float().cpu().numpy().astype(np.float64) * float(N)
-                    if bool(icp_f.any().item()):
-                        _, inv_gf = torch.unique(sel_f["patch_group_ids"][icp_f], return_inverse=True)
-                        pg_tf = torch.zeros(int(inv_gf.max().item()) + 1, dtype=torch.long, device=dev)
-                        pg_tf.scatter_(0, inv_gf, itiles[far_m][icp_f].long())
-                        rp_est = torch.bincount(pg_tf, minlength=ntiles).float().cpu().numpy().astype(np.float64) * float(N)
-                    else:
-                        rp_est = np.zeros(ntiles, dtype=np.float64)
-                else:
-                    rs_est = np.zeros(ntiles, dtype=np.float64)
-                    rp_est = np.zeros(ntiles, dtype=np.float64)
-
-                sync_buf_cpu = pack_stage0_sync_compact(
-                    rank, N, ntiles, own_base_np,
-                    loc_tmax_np, loc_cyc_np, loc_tok_np,
-                    rs_est, rp_est,
-                    t_rast_w0_ms=t_rast_w0_ms,
-                    eff_bw_gbps=bw_gbps * 0.865,
-                    offload_frac=offload_frac, beta=beta, gamma=gamma,
+            if w == 0 and W_stages > 1 and (enable_skip or enable_offload) and replay_route is None:
+                sync_work, sync_buf_cpu = launch_route(
+                    rank, N, own_base_np, t_tmax, t_cyc, tcnt, far_work,
+                    t_rast_w0_ms, bw_gbps, fraction, beta, gamma, patch_first,
                 )
-                sync_payload_bytes_last = int(sync_buf_cpu.numel() * 4)
-                sync_work = dist.all_reduce(sync_buf_cpu, op=dist.ReduceOp.SUM, async_op=True)
+                sync_payload_bytes_last = sync_buf_cpu.numel() * 4
+                total_tx_bytes += int(round(2.0 * (N - 1) / N * sync_payload_bytes_last))
 
-        # 3) Real 1-hop 2 KB FP16 far-stage patch return from helpers + CUDA associative merge on home peers
-        t_m0 = time.perf_counter()
-        if n_migrated > 0:
-            stream_rast.synchronize()
-            ret_send: list[torch.Tensor] = []
-            for d in range(N):
-                if d == rank:
-                    ret_send.append(torch.empty(0, dtype=torch.uint8))
-                    continue
-                ht_ids = np.where(moved_mask & (own_far_np == rank) & (own_base_np == d))[0]
-                if len(ht_ids) == 0:
-                    ret_send.append(torch.empty(0, dtype=torch.uint8))
-                    continue
-                patches_np = np.empty((len(ht_ids), 256, 4), dtype=np.float16)
-                for k_i, ht in enumerate(ht_ids):
-                    ty_h, tx_h = divmod(int(ht), tw)
-                    y0, y1 = ty_h * 16, min(H, (ty_h + 1) * 16)
-                    x0, x1 = tx_h * 16, min(W, (tx_h + 1) * 16)
-                    blk = torch.zeros((16, 16, 4), dtype=torch.float16, device=dev)
-                    blk[:y1 - y0, :x1 - x0, :] = state_rgba[y0:y1, x0:x1, :].to(torch.float16)
-                    patches_np[k_i] = blk.reshape(256, 4).cpu().numpy()
-                hdr_b = np.frombuffer(struct.pack("<i", len(ht_ids)), dtype=np.uint8)
-                tid_b = ht_ids.astype(np.int32).view(np.uint8)
-                dat_b = patches_np.view(np.uint8).reshape(-1)
-                ret_buf = torch.from_numpy(np.concatenate([hdr_b, tid_b, dat_b]).copy())
-                total_tx_bytes += int(ret_buf.numel())  # exact sent wire bytes incl. 4 B count + 4 B/tile IDs
-                payload_tx_bytes += len(ht_ids) * PATCH_DATA_BYTES
-                ret_send.append(ret_buf)
-
-            r_work, ret_recv, ret_lens = start_all_to_all_async(ret_send, N)
-            r_work.wait()
-            raw_r = ret_recv.numpy()
-            mig_tids_l, mig_rgba_l = [], []
-            pos_r = 0
-            for ln in ret_lens:
-                if ln <= 0:
-                    continue
-                seg = raw_r[pos_r:pos_r + ln]
-                pos_r += ln
-                k_cnt = struct.unpack_from("<i", seg, 0)[0]
-                if k_cnt > 0:
-                    t_end = 4 + k_cnt * RET_PATCH_HDR_BYTES
-                    mig_tids_l.append(seg[4:t_end].view(np.int32).copy())
-                    mig_rgba_l.append(seg[t_end:t_end + k_cnt * PATCH_DATA_BYTES].view(np.float16).reshape(k_cnt, 256, 4).copy())
-            if mig_tids_l:
-                mig_tids_g = torch.from_numpy(np.concatenate(mig_tids_l)).to(dev).contiguous()
-                mig_rgba_g = torch.from_numpy(np.concatenate(mig_rgba_l, axis=0)).to(dev).contiguous()
-                with torch.cuda.stream(stream_rast):
-                    ext.launch_associative_merge(H, W, tw, mig_tids_g, mig_rgba_g, state_rgba, out_rgb)
+        if n_migrated:
+            return_bytes, ret_payload = return_far_tiles(
+                ext, state_rgba, out_rgb, tw, own_base_np, own_far_np, rank, N, patch_dtype, stream_rast,
+            )
+            total_tx_bytes += return_bytes
+            payload_tx_bytes += ret_payload
 
         torch.cuda.synchronize()
-        dist.barrier()
         t_frame1 = time.perf_counter()
-
+        # Measure local framebuffer completion. Collect rank timings outside the timed region.
         if t_idx >= 1:
-            times_ms.append((t_frame1 - t_frame0) * 1000.0)
-            fe_ms_list.append((t_after_fe - t_frame0) * 1000.0)
-            pb_comm_ms_list.append(t_pb_comm_acc)
-            rast_ms_list.append(t_rast_acc)
-            merge_ms_list.append(sync_wait_ms_acc + (t_frame1 - t_m0) * 1000.0)
+            local_ms = (t_frame1 - t_frame0) * 1000.0
+            local_fe = (t_after_fe - t_frame0) * 1000.0
+            local_ctrl = local_ms - local_fe - t_pb_comm_acc - t_rast_acc
+            timing = torch.tensor([local_ms, local_fe, t_pb_comm_acc, t_rast_acc, local_ctrl,
+                                   sync_wait_ms_acc, *interval_waits], dtype=torch.float64)
+            all_timings = [torch.empty_like(timing) for _ in range(N)]
+            dist.all_gather(all_timings, timing)
+            rank_ms = [float(t[0]) for t in all_timings]
+            slowest = int(np.argmax(rank_ms))
+            critical = all_timings[slowest].tolist()
+            times_ms.append(critical[0])
+            fe_ms_list.append(critical[1])
+            pb_comm_ms_list.append(critical[2])
+            rast_ms_list.append(critical[3])
+            merge_ms_list.append(critical[4])
 
-        tx_pair = torch.tensor([total_tx_bytes, payload_tx_bytes], dtype=torch.int64)
-        dist.all_reduce(tx_pair, op=dist.ReduceOp.SUM)
-        bytes_mb_last = float(tx_pair[0].item()) / 1e6
-        payload_mb_last = float(tx_pair[1].item()) / 1e6
-        n_migrated_last = int(n_migrated)
-        dead_pct_last = float(dead_pct)
+            # Each variable-sized exchange first sends one int64 length per peer.
+            size_bytes = 8 * (N - 1) * (W_stages * (4 if mode == "amortized" else 2) + int(n_migrated > 0))
+            total_tx_bytes += size_bytes
+            traffic = torch.tensor([total_tx_bytes, payload_tx_bytes, forecast_bytes, interval_bytes,
+                                    return_bytes, n_predicted, n_actual_moved_patches], dtype=torch.int64)
+            dist.all_reduce(traffic, op=dist.ReduceOp.SUM)
+            tx, payload, forecasts, intervals, returned, predicted, actual = traffic.tolist()
+            bytes_mb_last = tx / 1e6
+            payload_mb_last = payload / 1e6
+            n_migrated_last = int(n_migrated)
+            dead_pct_last = float(dead_pct)
+            trial_audit.append(dict(
+                rank_ms=rank_ms, slowest_rank=slowest, frame_ms=critical[0],
+                route_apply_ms=critical[5], interval_exchange_ms=critical[6:],
+                predicted_patch_groups=predicted, candidate_tiles=n_advertised,
+                n_migrated=n_migrated, migrated_core_patches=actual,
+                forecast_bytes=forecasts, interval_bytes=intervals, return_bytes=returned,
+                return_payload_bytes=n_migrated * 1024 * patch_dtype.itemsize,
+                total_bytes=tx, payload_bytes=payload, split_size_bytes=size_bytes * N,
+            ))
 
         if t_idx == trials:
+            if capture_route is not None:
+                capture_route.update(base=own_base_np.copy(), skip=skip_bm.copy(), far=own_far_np.copy())
+            stats = torch.tensor([fb_isect_acc, cand_isect_acc, ov_grp_acc, tot_rem_grp_acc, ov_excess_b_acc],
+                                 dtype=torch.float64)
+            dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+            fb_isect_acc, cand_isect_acc, ov_grp_acc, tot_rem_grp_acc, ov_excess_b_acc = stats.tolist()
             # Exact global per-stage active intersection distribution for load-balance audit
             st_cnt_loc = torch.bincount(isect_stage.long(), minlength=W_stages).float().cpu() if fid.numel() > 0 else torch.zeros(W_stages, dtype=torch.float32)
             dist.all_reduce(st_cnt_loc, op=dist.ReduceOp.SUM)
@@ -1307,9 +1401,21 @@ def benchmark_distributed_view(
     max_dev_pct = float(np.max(np.abs(np.asarray(times_ms) - med_t)) / max(1e-6, med_t) * 100.0)
     out_rec = {
         "med_ms": med_t,
+        "trial_audit": trial_audit,
+        "timing": "rank maximum through framebuffer completion",
+        "route_replay": replay_route is not None,
+        "route_tiles": [[int(t), int(own_base_np[t]), int(own_far_np[t])]
+                        for t in np.flatnonzero(own_base_np != own_far_np)],
+        "overselection_audited": audit_overselection,
+        "partition_policy": partition_policy,
+        "patch_dtype": str(patch_dtype),
+        "mode": mode,
+        "patch_first": patch_first,
+        "enable_skip": enable_skip,
+        "enable_offload": enable_offload,
         "std_ms": std_t,
         "max_dev_pct": max_dev_pct,
-        "trial_ms": [round(float(x), 4) for x in times_ms],
+        "trial_ms": times_ms,
         "p95_ms": float(np.percentile(times_ms, 95)),
         "fe_ms": float(np.median(fe_ms_list)),
         "pb_comm_ms": float(np.median(pb_comm_ms_list)),
@@ -1341,6 +1447,7 @@ def benchmark_distributed_view(
 
 def render_single_gpu_ref(means, quats, scales, opacities, sh, sh_deg, cam, target_w, trials: int = 5):
     """Single-Orin official gsplat 1.5.3 reference using identical 1-warmup + `trials` steady-state protocol."""
+    import gsplat
     vm, Kmat, W, H = cam_to_viewmat_K(cam, target_w=target_w)
     tw, th_n = (W + 15) // 16, (H + 15) // 16
     e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
@@ -1471,12 +1578,15 @@ def benchmark_concurrent_batch(
     dev = local_means.device
     stream_fe = torch.cuda.Stream(device=dev)
     stream_be = torch.cuda.Stream(device=dev)
+    enable_offload = enable_offload and W_stages > 1 and offload_frac > 0
+    fraction = offload_frac if enable_offload else 0.0
     prev_hist_cyc_ref = [None]  # mutable single-slot container for true Grendel-GS Hist-2D updates
 
     def _launch_stage(req: dict, w: int, stream_tx: torch.cuda.Stream) -> dict:
         H, W, tw, th_n, ntiles = req["H"], req["W"], req["tw"], req["th_n"], req["ntiles"]
         pv = req["pv"]
         tile_owner_cur = req["tile_owner_cur"]
+        tile_owner_base = req["tile_owner_base"]
         rc_dict = req["rc_dict"]
 
         # GPU-side event dependency so `stream_tx` never reads default-stream H2D copies early
@@ -1487,10 +1597,9 @@ def benchmark_concurrent_batch(
             it_w = req["itiles"][mw]
             gsh_w = req["g_sh"][mw]
 
-            global_iv = None
             if mode == "amortized":
                 l_gt, l_gsh, l_zL, l_zU = extract_candidate_depth_intervals(
-                    fid_w, it_w, gsh_w, shard_to_node, tile_owner_cur, pv["dep"],
+                    fid_w, it_w, gsh_w, shard_to_node, tile_owner_base, pv["dep"],
                     ntiles=ntiles, num_nodes=N, mode=mode,
                     m2d=pv["m2d"], radii=pv["radii"], tw=tw, th=th_n,
                 )
@@ -1504,7 +1613,7 @@ def benchmark_concurrent_batch(
 
         with torch.cuda.stream(stream_tx):
             sel = select_hybrid_representation(
-                fid_w, it_w, gsh_w, shard_to_node, tile_owner_cur,
+                fid_w, it_w, gsh_w, shard_to_node, tile_owner_base,
                 ntiles=ntiles, num_nodes=N, mode=mode,
                 use_interval_split=(mode == "amortized"),
                 patch_include_local=(rc_dict is not None),
@@ -1515,13 +1624,21 @@ def benchmark_concurrent_batch(
             icp = sel["isect_in_core_patch"]
             is_fb = sel["isect_is_fallback"]
             core_idx = torch.where(icp)[0]
+            remote = tile_owner_cur[it_w] != rank
 
         s_send_bufs, _ = pack_splat_stream_pinned(
-            N, rank, tw, fid_w, it_w, gsh_w, icp, sel["is_remote"], is_fb,
+            N, rank, tw, fid_w, it_w, gsh_w, icp, remote, is_fb,
             tile_owner_cur, pv["m2d"], pv["con"], pv["col"], local_opacities, pv["dep"],
             stream_tx,
         )
-        s_work, s_recv_flat, _ = start_all_to_all_async(s_send_bufs, N)
+        counts = None
+        if w == 0 and W_stages > 1 and enable_offload:
+            with torch.cuda.stream(stream_tx):
+                counts = predict_far_counts(
+                    req["fid"], req["itiles"], req["g_sh"], req["isect_stage"], shard_to_node,
+                    req["tile_owner_base"], pv, N, 2 if W_stages >= 3 else 1, W_stages, mode,
+                )
+        s_work, s_recv_flat, s_lens, _ = start_stage0_splats(s_send_bufs, counts, req["own_base_np"], rank)
 
         with torch.cuda.stream(stream_tx):
             if core_idx.numel() > 0:
@@ -1573,6 +1690,7 @@ def benchmark_concurrent_batch(
         p_work, p_recv_flat, _ = start_all_to_all_async(p_send_bufs, N)
         return {
             "w": w, "fid_w": fid_w, "it_w": it_w, "icp": icp,
+            "s_lens": s_lens, "counts": counts,
             "s_work": s_work, "s_recv_flat": s_recv_flat,
             "p_work": p_work, "p_recv_flat": p_recv_flat,
             "p_tids": p_tids, "p_shs": p_shs, "p_deps": p_deps, "p_rgba": p_rgba,
@@ -1581,6 +1699,10 @@ def benchmark_concurrent_batch(
     def _consume_stage(req: dict, st: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
         st["s_work"].wait()
         st["p_work"].wait()
+        if st["counts"] is not None:
+            st["s_recv_flat"], req["far_work"] = split_far_counts(
+                st["s_recv_flat"], st["s_lens"], st["counts"], req["own_base_np"], rank,
+            )
         t_c0 = time.perf_counter()
         H, W, tw, th_n, ntiles = req["H"], req["W"], req["tw"], req["th_n"], req["ntiles"]
         pv = req["pv"]
@@ -1605,7 +1727,7 @@ def benchmark_concurrent_batch(
             else:
                 all_ptids, all_pdeps, all_pshs, all_prgba = rem_ptids, rem_pdeps, rem_pshs, rem_prgba
 
-            patch_mask = build_bitpacked_patch_mask(all_ptids, all_pshs, ntiles, M, dev) if (all_ptids.numel() > 0 and mode == "amortized") else None
+            patch_mask = build_bitpacked_patch_mask(all_ptids, all_pshs, ntiles, M, dev) if (all_ptids.numel() > 0 and mode in ("amortized", "raw_count")) else None
 
             n_loc_g = local_means.shape[0]
             if rem_m2d.shape[0] > 0:
@@ -1621,7 +1743,7 @@ def benchmark_concurrent_batch(
             loc_s_tiles = st["it_w"][loc_s_mask].long()
             loc_s_toks = st["fid_w"][loc_s_mask].to(torch.int32)
             rem_s_tiles, rem_s_toks = expand_remote_splats_with_dedup(
-                rem_bbox, rem_sh_fb, tile_owner_cur, rank, tw, ntiles, M, patch_mask, n_loc_g,
+                rem_bbox, rem_sh_fb, tile_owner_cur, rank, tw, ntiles, M, patch_mask, n_loc_g, req["alive_mask"],
             )
             s_tiles = torch.cat([loc_s_tiles, rem_s_tiles], dim=0)
             s_toks = torch.cat([loc_s_toks, rem_s_toks], dim=0)
@@ -1714,8 +1836,6 @@ def benchmark_concurrent_batch(
         stream_fe.synchronize()
         agg_vec = torch.cat([base_w_loc, z_hist_loc], dim=0)
         dist.all_reduce(agg_vec, op=dist.ReduceOp.SUM)
-        # Ring all-reduce sent wire bytes per rank: 2 * (N - 1) / N * sizeof(agg_vec)
-        agg_wire_b = int(round(2.0 * (N - 1) / max(1, N) * agg_vec.numel() * 4))
         tc_global = agg_vec[:ntiles].numpy().astype(np.float64)
         z_hist_global = agg_vec[ntiles:].numpy().astype(np.float64)
 
@@ -1761,11 +1881,10 @@ def benchmark_concurrent_batch(
         req["st0"] = _launch_stage(req, 0, stream_fe)
         return req
 
-    def _finish_request_backend(req: dict) -> None:
+    def _finish_request_backend(req: dict) -> dict:
         H, W, tw, ntiles = req["H"], req["W"], req["tw"], req["ntiles"]
         own_base_np = req["own_base_np"]
         own_far_np = own_base_np.copy()
-        moved_mask = np.zeros(ntiles, dtype=bool)
         n_migrated = 0
         far_start_stage = 2 if W_stages >= 3 else 1
         sync_work = None
@@ -1773,113 +1892,30 @@ def benchmark_concurrent_batch(
 
         # Consume Stage-0 (already in flight from frontend!)
         t_tmax0, t_cyc0, tcnt0, t_w0_ms = _consume_stage(req, req["st0"])
+        n_advertised = 0
         if W_stages > 1 and (enable_skip or enable_offload):
-            far_m = req["isect_stage"] >= far_start_stage
-            if bool(far_m.any().item()):
-                sel_f = select_hybrid_representation(
-                    req["fid"][far_m], req["itiles"][far_m], req["g_sh"][far_m],
-                    shard_to_node, req["tile_owner_base"], ntiles=ntiles, num_nodes=N,
-                    mode=mode, use_interval_split=False, depths=req["pv"]["dep"], bsp_rank=req["bsp_rank"],
-                    m2d=req["pv"]["m2d"], radii=req["pv"]["radii"], tw=tw, th=req["th_n"],
-                )
-                icp_f = sel_f["isect_in_core_patch"]
-                rs_est = torch.bincount(req["itiles"][far_m][~icp_f], minlength=ntiles).float().cpu().numpy().astype(np.float64) * float(N)
-                if bool(icp_f.any().item()):
-                    _, inv_gf = torch.unique(sel_f["patch_group_ids"][icp_f], return_inverse=True)
-                    pg_tf = torch.zeros(int(inv_gf.max().item()) + 1, dtype=torch.long, device=dev)
-                    pg_tf.scatter_(0, inv_gf, req["itiles"][far_m][icp_f].long())
-                    rp_est = torch.bincount(pg_tf, minlength=ntiles).float().cpu().numpy().astype(np.float64) * float(N)
-                else:
-                    rp_est = np.zeros(ntiles, dtype=np.float64)
-            else:
-                rs_est = np.zeros(ntiles, dtype=np.float64)
-                rp_est = np.zeros(ntiles, dtype=np.float64)
-
-            sync_buf_cpu = pack_stage0_sync_compact(
-                rank, N, ntiles, own_base_np,
-                t_tmax0.cpu().numpy().astype(np.float64),
-                t_cyc0.float().cpu().numpy().astype(np.float64),
-                tcnt0.float().cpu().numpy().astype(np.float64),
-                rs_est, rp_est, t_rast_w0_ms=max(0.05, t_w0_ms),
-                eff_bw_gbps=bw_gbps * 0.865, offload_frac=offload_frac, beta=beta, gamma=gamma,
+            sync_work, sync_buf_cpu = launch_route(
+                rank, N, own_base_np, t_tmax0, t_cyc0, tcnt0, req.get("far_work"),
+                t_w0_ms, bw_gbps, fraction, beta, gamma,
             )
-            sync_work = dist.all_reduce(sync_buf_cpu, op=dist.ReduceOp.SUM, async_op=True)
 
-        # Execute Stages 1 .. W_stages - 1 (with Stage-0 compact sync hidden behind Stage 1!)
         for w in range(1, W_stages):
             if w == far_start_stage and sync_work is not None:
                 sync_work.wait()
-                skip_bm, pred_gpu_ms, rem_rx_ms, rem_p_np, _ = unpack_stage0_sync_compact(
-                    sync_buf_cpu, N, ntiles, own_base_np, offload_frac,
+                skip_bm, own_far_np, _, n_migrated, n_advertised = resolve_route(
+                    sync_buf_cpu, own_base_np, N, fraction, True, gamma, bw_gbps,
                 )
-                sync_work = None
                 if enable_skip:
                     req["alive_mask"] = torch.from_numpy(~skip_bm).to(dev)
-                if enable_offload:
-                    own_far_np, moved_mask, n_migrated, _ = schedule_far_offload(
-                        own_base_np, np.zeros(ntiles, dtype=np.float64),
-                        pred_gpu_ms * 1e6, rem_p_np,
-                        rem_rx_ms=rem_rx_ms, pred_rem_gpu_ms=pred_gpu_ms,
-                        num_nodes=N, offload_frac=offload_frac, patch_first=True, gamma=gamma,
-                    )
+                if n_migrated:
                     req["tile_owner_cur"] = torch.from_numpy(own_far_np).to(dev).long()
-                    helper_tiles = np.where(moved_mask & (own_far_np == rank) & (own_base_np != rank))[0]
-                    if len(helper_tiles) > 0:
-                        stream_be.synchronize()
-                        for ht in helper_tiles:
-                            ty_h, tx_h = divmod(int(ht), tw)
-                            y0, y1 = ty_h * 16, min(H, (ty_h + 1) * 16)
-                            x0, x1 = tx_h * 16, min(W, (tx_h + 1) * 16)
-                            req["state_rgba"][y0:y1, x0:x1, :3] = 0.0
-                            req["state_rgba"][y0:y1, x0:x1, 3] = 1.0
+                    reset_helpers(req["state_rgba"], tw, own_base_np, own_far_np, rank, stream_be)
             st_w = _launch_stage(req, w, stream_be)
             _consume_stage(req, st_w)
 
-        # 1-hop 2 KB FP16 far-stage patch return + CUDA associative merge
-        if n_migrated > 0:
-            stream_be.synchronize()
-            ret_send: list[torch.Tensor] = []
-            for d in range(N):
-                if d == rank:
-                    ret_send.append(torch.empty(0, dtype=torch.uint8))
-                    continue
-                ht_ids = np.where(moved_mask & (own_far_np == rank) & (own_base_np == d))[0]
-                if len(ht_ids) == 0:
-                    ret_send.append(torch.empty(0, dtype=torch.uint8))
-                    continue
-                patches_np = np.empty((len(ht_ids), 256, 4), dtype=np.float16)
-                for k_i, ht in enumerate(ht_ids):
-                    ty_h, tx_h = divmod(int(ht), tw)
-                    y0, y1 = ty_h * 16, min(H, (ty_h + 1) * 16)
-                    x0, x1 = tx_h * 16, min(W, (tx_h + 1) * 16)
-                    blk = torch.zeros((16, 16, 4), dtype=torch.float16, device=dev)
-                    blk[:y1 - y0, :x1 - x0, :] = req["state_rgba"][y0:y1, x0:x1, :].to(torch.float16)
-                    patches_np[k_i] = blk.reshape(256, 4).cpu().numpy()
-                hdr_b = np.frombuffer(struct.pack("<i", len(ht_ids)), dtype=np.uint8)
-                ret_send.append(torch.from_numpy(np.concatenate([hdr_b, ht_ids.astype(np.int32).view(np.uint8), patches_np.view(np.uint8).reshape(-1)]).copy()))
-            r_work, ret_recv, ret_lens = start_all_to_all_async(ret_send, N)
-            r_work.wait()
-            raw_r = ret_recv.numpy()
-            mig_tids_l, mig_rgba_l = [], []
-            pos_r = 0
-            for ln in ret_lens:
-                if ln <= 0:
-                    continue
-                seg = raw_r[pos_r:pos_r + ln]
-                pos_r += ln
-                k_cnt = struct.unpack_from("<i", seg, 0)[0]
-                if k_cnt > 0:
-                    t_end = 4 + k_cnt * RET_PATCH_HDR_BYTES
-                    mig_tids_l.append(seg[4:t_end].view(np.int32).copy())
-                    mig_rgba_l.append(seg[t_end:t_end + k_cnt * PATCH_DATA_BYTES].view(np.float16).reshape(k_cnt, 256, 4).copy())
-            if mig_tids_l:
-                with torch.cuda.stream(stream_be):
-                    ext.launch_associative_merge(
-                        H, W, tw,
-                        torch.from_numpy(np.concatenate(mig_tids_l)).to(dev).contiguous(),
-                        torch.from_numpy(np.concatenate(mig_rgba_l, axis=0)).to(dev).contiguous(),
-                        req["state_rgba"], req["out_rgb"],
-                    )
+        if n_migrated:
+            return_far_tiles(ext, req["state_rgba"], req["out_rgb"], tw,
+                             own_base_np, own_far_np, rank, N, torch.float16, stream_be)
 
         # True historical cycle feedback for Grendel-GS Hist-2D across concurrent views
         if partition_policy == "hist2d":
@@ -1888,42 +1924,43 @@ def benchmark_concurrent_batch(
             dist.all_reduce(cyc_cpu, op=dist.ReduceOp.SUM)
             prev_hist_cyc_ref[0] = cyc_cpu.numpy().astype(np.float64)
 
-    batch_ms_list = []
-    req_lat_all = []
-    num_batches = max(1, min(n_cams, 6))
-    for b_idx in range(num_batches):
-        batch_cams = [cams[(b_idx + k) % n_cams] for k in range(concurrent_k)]
+        return {"candidate_tiles": n_advertised, "n_migrated": n_migrated,
+                "return_payload_bytes": n_migrated * PATCH_DATA_BYTES}
+
+    batches = []
+    for b_idx in range(min(n_cams, 6)):
+        indices = [(b_idx + k) % n_cams for k in range(concurrent_k)]
         torch.cuda.synchronize()
         dist.barrier()
         t_b0 = time.perf_counter()
 
-        # Pipelined overlap: request k+1 frontend + Stage-0 transfer overlaps with request k full W-stage backend
-        inflight = _launch_request_frontend(batch_cams[0])
-        for k in range(1, len(batch_cams)):
-            next_req = _launch_request_frontend(batch_cams[k])
-            _finish_request_backend(inflight)
+        # Preserve the six overlapping windows. Every request arrives at batch release.
+        inflight = _launch_request_frontend(cams[indices[0]])
+        samples, local_ms = [], []
+        for k, vi in enumerate(indices):
+            if k + 1 < concurrent_k:
+                next_req = _launch_request_frontend(cams[indices[k + 1]])
+            sample = _finish_request_backend(inflight)
             stream_be.synchronize()
-            req_lat_all.append((time.perf_counter() - t_b0) * 1000.0)
-            inflight = next_req
-        _finish_request_backend(inflight)
-        stream_be.synchronize()
-        req_lat_all.append((time.perf_counter() - t_b0) * 1000.0)
+            local_ms.append((time.perf_counter() - t_b0) * 1000.0)
+            samples.append(dict(view_idx=vi, img_name=cams[vi].get("img_name", str(vi)), **sample))
+            if k + 1 < concurrent_k:
+                inflight = next_req
+        # Reduce after the final completion to avoid a barrier per request.
+        elapsed = torch.tensor(local_ms, dtype=torch.float64)
+        dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
+        for sample, ms in zip(samples, elapsed.tolist()):
+            sample["completion_ms"] = ms
+        batches.append(samples)
 
-        dist.barrier()
-        batch_ms_list.append((time.perf_counter() - t_b0) * 1000.0)
-
-    med_b = float(np.median(batch_ms_list))
     return {
-        "concurrent_k": int(concurrent_k),
+        **concurrent_summary(batches),
         "W_stages": int(W_stages),
         "enable_skip": bool(enable_skip),
         "enable_offload": bool(enable_offload),
         "partition_policy": partition_policy,
         "pipelined_overlap": True,
-        "batch_med_ms": med_b,
-        "batch_p95_ms": float(np.percentile(batch_ms_list, 95)),
-        "req_p95_ms": float(np.percentile(req_lat_all, 95)),
-        "agg_fps": float(concurrent_k * 1000.0 / max(1e-6, med_b)),
+        "timing": "batch release to slowest rank completion, excluding reporting collectives",
     }
 
 
@@ -1970,12 +2007,15 @@ def main():
     p.add_argument("--synthetic", action="store_true", help="Run self-contained synthetic 3DGS cloud without external datasets")
     p.add_argument("--out", default="results/cluster_distributed.json")
     args = p.parse_args()
+    if args.trials < 1 or args.W < 1 or args.concurrent_views < 1 or not 0 <= args.offload_frac <= 1 or args.bw_gbps <= 0:
+        p.error("Expected positive trials, W, K, bandwidth and an offload fraction in [0, 1]")
 
     rank, N = init_distributed()
     ext = load_flowgs_ext()
     lpips_eval = None if args.synthetic else (LPIPSEvaluator() if rank == 0 else None)
     data_root = Path(args.data_root)
-    results = {"world_size": N, "config": vars(args), "scenes": {}}
+    from flowgs.provenance import runtime_metadata
+    results = {**runtime_metadata(), "world_size": N, "config": vars(args), "scenes": {}}
     scene_list = ["synthetic"] if args.synthetic else args.scenes
 
     for scene in scene_list:
@@ -1992,6 +2032,7 @@ def main():
             )
             views = load_test_views(sdir, max_views=args.max_views if args.max_views > 0 else None)
             target_w = args.target_w
+        n_scene = int(means.shape[0])
         sh_deg = int(round(math.sqrt(sh.shape[1]))) - 1
         parts = prepare_rank_partitions(means, quats, scales, opacities, sh, rank, N, args.M)
         f_idx, f_lsh, f_s2n, f_tree = parts["flow"]
@@ -2018,7 +2059,7 @@ def main():
                 ref_img, W_ref, H_ref, single_ms = render_single_gpu_ref(
                     means, quats, scales, opacities, sh, sh_deg, cam, target_w, trials=args.trials,
                 )
-                gt_img = load_gt_tensor(gt_path, W_ref, H_ref) if gt_path is not None else ref_img
+                gt_img = load_gt_tensor(gt_path, W_ref, H_ref) if gt_path is not None else None
             dist.barrier()
 
             row = {"view_idx": vi, "img_name": cam.get("img_name", str(vi)), "single_orin_ms": single_ms}
@@ -2055,6 +2096,7 @@ def main():
                 retina_aabbs=r_aabbs, retina_g_off=r_off, retina_g_sh=r_sh,
                 gt_img=gt_img, ref_img=ref_img, lpips_eval=lpips_eval, bw_gbps=args.bw_gbps,
             )
+            audit_route = {}
             row["flowgs"], rgb_fg, _ = benchmark_distributed_view(
                 ext, rank, N, args.M,
                 fm, fq, fs, fo, fsh,
@@ -2063,22 +2105,31 @@ def main():
                 patch_first=True, offload_frac=args.offload_frac, beta=args.beta, gamma=args.gamma,
                 trials=args.trials, partition_policy="hybrid2d",
                 gt_img=gt_img, ref_img=ref_img, lpips_eval=lpips_eval,
-                bw_gbps=args.bw_gbps, audit_overselection=(args.audit or args.ablation),
+                bw_gbps=args.bw_gbps, capture_route=audit_route,
             )
             if args.audit or args.ablation:
-                # Table 2 FP32-patch control isolates FP16 quantization vs. intra-stage ordering delta
+                # FP32 quality control replays the final FP16 route, including its skip set.
                 row["flowgs_fp32_patch"], _, _ = benchmark_distributed_view(
                     ext, rank, N, args.M,
                     fm, fq, fs, fo, fsh,
                     sh_deg, f_lsh, f_s2n, f_tree, cam, target_w,
                     "amortized", args.W, async_pipeline=True, enable_skip=True, enable_offload=True,
                     patch_first=True, offload_frac=args.offload_frac, beta=args.beta, gamma=args.gamma,
-                    trials=1, partition_policy="hybrid2d", patch_dtype=torch.float32,
+                    trials=1, partition_policy="hybrid2d", patch_dtype=torch.float32, replay_route=audit_route,
+                    audit_overselection=True,
                     gt_img=gt_img, ref_img=ref_img, bw_gbps=args.bw_gbps,
                 )
+                if row["flowgs"]["route_tiles"] != row["flowgs_fp32_patch"]["route_tiles"]:
+                    raise RuntimeError("Precision audit used different routes")
+                # Replay uses identical (stage, shard, tile) routes and the FP16 selection
+                # threshold. Its over-selection audit prices normal FP16 wire records.
+                for key in ("overselect_groups", "total_remote_groups", "overselect_excess_bytes"):
+                    row["flowgs"][key] = row["flowgs_fp32_patch"][key]
+                row["flowgs"]["overselection_audited"] = True
             if args.ablation:
                 for ab_name, ab_mode, ab_W, ab_ap, ab_sk, ab_of, ab_pf in [
                     ("b0_interleave", "splat_only", 1,      False, False, False, True),
+                    ("b0_hybrid2d",   "splat_only", 1,      False, False, False, True),
                     ("m1_raw",        "raw_count",  1,      False, False, False, True),
                     ("m1_amort",      "amortized",  1,      False, False, False, True),
                     ("m1_pipe",       "amortized",  args.W, True,  False, False, True),
@@ -2091,15 +2142,16 @@ def main():
                         sh_deg, f_lsh, f_s2n, f_tree, cam, target_w,
                         ab_mode, ab_W, async_pipeline=ab_ap, enable_skip=ab_sk, enable_offload=ab_of,
                         patch_first=ab_pf, offload_frac=args.offload_frac, beta=args.beta, gamma=args.gamma,
-                        trials=args.trials, partition_policy="hybrid2d",
+                        trials=args.trials, partition_policy="count2d" if ab_name == "b0_interleave" else "hybrid2d",
                         gt_img=gt_img, ref_img=ref_img, bw_gbps=args.bw_gbps,
                     )
             scene_rows.append(row)
             if rank == 0:
+                quality = f"{row['flowgs']['psnr_gt']:.2f}dB" if "psnr_gt" in row["flowgs"] else "n/a"
                 print(
                     f"[{scene} {vi+1:2d}/{len(views)}] "
                     f"FlowGS={row['flowgs']['med_ms']:5.2f}ms ({row['flowgs']['total_bytes_mb']:4.1f}MB, "
-                    f"GT={row['flowgs'].get('psnr_gt',0):.2f}dB, vsRef={row['flowgs'].get('psnr_vs_ref',0):.2f}dB) | "
+                    f"GT={quality}, vsRef={row['flowgs'].get('psnr_vs_ref',0):.2f}dB) | "
                     f"Grendel={row['grendel_hist']['med_ms']:5.2f}ms | Retina={row['retinags']['med_ms']:5.2f}ms",
                     flush=True,
                 )
@@ -2141,7 +2193,7 @@ def main():
                 retina_aabbs=r_aabbs, retina_g_off=r_off, retina_g_sh=r_sh,
             )
         results["scenes"][scene] = {
-            "num_gaussians": int(fm.shape[0] * N),
+            "num_gaussians": n_scene,
             "kd_build_time_s": parts["kd_build_s"],
             "retinags_boundary_dup_factor": parts["ret_dup"],
             "concurrent": conc_out,
@@ -2152,7 +2204,7 @@ def main():
         out_p = Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(results, indent=2))
-        print(f"[DONE] Saved {N}-node async distributed results to {out_p}", flush=True)
+        print(f"[DONE] Saved {N}-rank async distributed results to {out_p}", flush=True)
     dist.destroy_process_group()
 
 

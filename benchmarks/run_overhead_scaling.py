@@ -7,7 +7,7 @@ Launches via `torchrun` across N Ethernet-connected GPUs (e.g., N in {4, 8, 16, 
            --master_addr=$MASTER_IP --master_port=29500 \
            benchmarks/run_overhead_scaling.py --data_root $FLOWGS_DATA_ROOT
 
-Measures the exact live runtime objects used by `run_cluster_distributed.py`:
+Component microbenchmarks. The control and merge timings use synthetic inputs:
   1) Sharded per-rank CUDA memory (`1/N` Gaussians + FP32 `[H,W,4]` state + `[H,W,3]` RGB +
      true 1-bit bit-packed `[ntiles, ceil(M/8)]` mask) alongside real `torch.cuda.memory_allocated()`
      and `torch.cuda.max_memory_allocated()`.
@@ -34,6 +34,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from csrc.build_ext import load_flowgs_ext
+from flowgs.provenance import resume_sweep
 from flowgs.io_utils import load_ply, load_test_views, cam_to_viewmat_K
 from flowgs.kd_partition import build_kdtree_microshards
 from flowgs.transmittance_sched import static_grid_owners, schedule_far_offload
@@ -58,11 +59,9 @@ def main() -> None:
     data_root = Path(args.data_root)
     out_p = Path(args.out)
     M = max(128, 8 * N)
-    if rank == 0 and out_p.exists():
-        out = json.loads(out_p.read_text())
-    else:
-        out = {}
+    out = resume_sweep(out_p, rank)
     out["world_size"] = N
+    out["ctrl_scope"] = "Synthetic load + local dummy merge. Excludes forecast, intervals and helper returns."
     for k in ["mem_N", "ctrl_N", "kd_scale"]:
         out.setdefault(k, {})
 

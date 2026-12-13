@@ -41,7 +41,7 @@ FlowGS/
 
 ## Hardware & Software Requirements
 
-- **Primary Evaluation Cluster**: Homogeneous 16-node (scaling from 4 to 32 nodes) NVIDIA Jetson AGX Orin 64GB cluster (`MAXN` mode pinned at 1.30 GHz via `nvpmodel -m 0 && jetson_clocks`) interconnected over switched 10GbE Ethernet (using Linux `tc` shaping for 5 GbE and higher-speed switch ports for 25–40 GbE).
+- **Primary Evaluation Cluster**: Homogeneous 16-node (scaling from 4 to 32 nodes) NVIDIA Jetson AGX Orin 64GB cluster (`MAXN` mode pinned at 1.30 GHz via `nvpmodel -m 0 && jetson_clocks`) interconnected over switched 10GbE Ethernet (use Linux `tc` for lower rates. Higher rates require supporting host NICs, links and switches).
 - **Portable Arbitrary-$N$ Deployment**: FlowGS's JIT CUDA builder (`csrc/build_ext.py`), arbitrary-$N$ KD-Tree/2D partitioners, and `torchrun` Gloo runtime (`benchmarks/run_cluster_distributed.py`) run across any cluster size $N \ge 2$ and homogeneous or heterogeneous CUDA hosts.
 - **Software Stack**: Ubuntu 24.04.5 LTS, CUDA 12/13, PyTorch >= 2.4 (`torch.distributed` / `torchrun`), `gsplat==1.5.3`, Python 3.10+.
 - **Datasets**: Official 30,000-iteration FP32 3DGS checkpoints (`bicycle`, `garden`, `stump`, `treehill`, `flowers`, `drjohnson` from Mip-NeRF 360 and Deep Blending) placed under `$FLOWGS_DATA_ROOT/<scene>/` with `point_cloud.ply`, `cameras.json`, and `gt/`.
@@ -72,6 +72,30 @@ python3 benchmarks/verify_lan_merge.py --role server --port 29580
 # Sender node:
 python3 benchmarks/verify_lan_merge.py --role client --host <PEER_IP> --port 29580
 ```
+
+## Verifying a distributed run
+
+Run `make test-cpu` with NumPy, Pillow and CPU PyTorch with Gloo. The suite uses projected intersections, three local Gloo ranks and deterministic logical partitions with 2, 4, 8, 16 and 32 ranks. It checks single-tile fallback, partial cores, skipped tiles, cost forecasts, return records and latency populations. Use `make kick-the-tires` for CUDA checks. A single board with multiple ranks can test correctness but cannot establish cluster speedups.
+
+`make reproduce` and `make export-csv` use `results/distributed-v2/`. Set `FLOWGS_RESULTS_DIR` to isolate different runs. Each distributed JSON includes a source fingerprint. The exporters reject older summaries that lack raw timing records or use different runtime versions. For an individual audited run:
+
+```bash
+python3 benchmarks/export_golden_csvs.py --input results/distributed-v2/e2e_and_ablation.json
+```
+
+### Routing and quality
+
+* For four stages, the home rank retains stages 0 and 1. Each source predicts splat intersections and remote patch groups separately for stages 2 and 3, using the base partition. The existing stage-0 splat exchange carries two int32 counts per destination tile in increasing tile order. Each owner adds its own compute work and charges only remote input to its receive estimate. The cluster sends `8 * (N - 1) * ntiles` extra bytes for these predictions. Skip-only runs omit them.
+* One compact SUM communicates the skip bitmap, per-node loads and bounded candidate slots. Its size excludes the prediction headers. Patch-First advertises tiles with predicted patch groups. Agnostic scheduling uses GPU cost only. Selection uses the home partition and transport uses the updated owner. A helper may consume a patch locally. Interval fallback can still remove all predicted cores. Inspect `migrated_core_patches` for the realized count.
+* An exact fallback record suppresses normal bounding-box expansion for its shard and tile even when no patch survives. The exact record itself bypasses the mask. Skipped tiles are excluded at expansion too.
+* In an audit, `flowgs_fp32_patch` replays the final FP16 home, skip and migration decisions with FP32 core and return payloads. Its timings include extra diagnostics and exclude online planning. Use it for quality only. `route_tiles` gives the final trial's tile, home and helper IDs. Over-selection uses the replay and prices FP16 payloads. Fallback and over-selection statistics are summed over source ranks.
+
+### Timing and traffic
+
+* The JSON `trial_audit` array contains all measured repetitions after one warm-up. Each frame ends at the slowest rank's synchronized framebuffer completion. Reporting collectives, RGB gathering and quality checks follow timing. `med_ms` is the median of these rank maxima. The top-level traffic, routing and image fields refer to the last trial. The CSV `trial_audit.csv` preserves each repetition.
+* `interval_exchange_ms` covers both owner-routed exchanges and interval reduction on the critical rank per stage. `route_apply_ms` covers exposed routing wait, scheduling and application. These are subsets of frame time. `total_bytes` counts serialized records, headers, interval messages and length exchanges, with ring estimates for all-reduces. It excludes transport framing and post-frame reporting. The separate overhead profiler uses synthetic loads and dummy local merges.
+* Concurrent serving keeps up to six overlapping windows, starting at indices 0 through 5 and wrapping at the scene boundary. All requests in a window arrive together. For each request take the maximum rank completion time since release, then take the maximum request time for the batch. Reductions run after the last request. `concurrent_latency.csv` reports separate per-scene request and batch P95/P99 values and sample counts. Check `requests` for the individual view IDs and times. A one-view synthetic smoke run repeats that view.
+* The ablation starts from uniform sharding with current-view Count-2D. `b0_interleave` changes sharding alone. `b0_hybrid2d` then changes partition weights. History-based partitioning stays available as a separate baseline. `BW_LABEL` is a configuration label. Record physical NIC, negotiated rate and measured throughput separately.
 
 ## License
 

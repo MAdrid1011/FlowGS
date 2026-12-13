@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from torch.utils.cpp_extension import load
 
 _EXT_CACHE = None
 
 
 def load_flowgs_ext():
+    from torch.utils.cpp_extension import load
     global _EXT_CACHE
     if _EXT_CACHE is not None:
         return _EXT_CACHE

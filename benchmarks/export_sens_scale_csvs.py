@@ -2,15 +2,17 @@
 """Export Golden-Ratio CSVs for Sec. 6.4 Scalability (Fig. 13-14) and Sec. 6.5 Sensitivity (Fig. 15-17)."""
 from __future__ import annotations
 
+import os
 import csv
 import json
 from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-SENS_JSON = ROOT / "results/sens_and_scale.json"
-GAUSS_JSON = ROOT / "results/scale_gauss.json"
-CSV_DIR = ROOT / "results/csv"
+RESULTS = Path(os.environ.get("FLOWGS_RESULTS_DIR", ROOT / "results"))
+SENS_JSON = RESULTS / "sens_and_scale.json"
+GAUSS_JSON = RESULTS / "scale_gauss.json"
+CSV_DIR = RESULTS / "csv"
 CSV_DIR.mkdir(parents=True, exist_ok=True)
 
 SCENES = [
@@ -19,7 +21,7 @@ SCENES = [
     ("drjohnson", "(c) DrJohnson"),
 ]
 SCENE_KEYS = ["bicycle", "garden", "drjohnson"]
-METHODS = [("retinags", "RetinaGS"), ("grendel", "Grendel-GS"), ("flowgs", "FlowGS")]
+METHODS = [("retinags", "RetinaGS"), ("grendel", "Grendel Count-2D"), ("flowgs", "FlowGS")]
 
 
 def write_csv(path: Path, rows: list[list[str]]) -> None:
@@ -29,7 +31,16 @@ def write_csv(path: Path, rows: list[list[str]]) -> None:
 
 def main() -> None:
     d = json.loads(SENS_JSON.read_text())
-    dg = json.loads(GAUSS_JSON.read_text())["scale_gauss"]
+    gauss = json.loads(GAUSS_JSON.read_text())
+    sources = [d, gauss]
+    for filename in ("overhead_scaling.json", "e2e_and_ablation.json"):
+        path = RESULTS / filename
+        if path.exists():
+            sources.append(json.loads(path.read_text()))
+    if (not d.get("runtime_sha256") or any(x.get("schema") != "flowgs-distributed-v2"
+            or x.get("runtime_sha256") != d["runtime_sha256"] for x in sources)):
+        raise ValueError("Refusing to combine legacy or mismatched runtime measurements")
+    dg = gauss["scale_gauss"]
 
     # ── Fig. 13: Hardware & Interconnect Scalability (per-scene two-level x-axis) ─
     scene_disp = [("bicycle", "Bicycle"), ("garden", "Garden"), ("drjohnson", "DrJohnson")]
@@ -139,7 +150,7 @@ def main() -> None:
         write_csv(CSV_DIR / f"fig17_sens_offload_{sc}.csv", rows)
 
     # ── Fig. 18: System Overhead Scaling (3-scene single-axis + asymptote) ────
-    oh_json = ROOT / "results/overhead_scaling.json"
+    oh_json = RESULTS / "overhead_scaling.json"
     if oh_json.exists():
         do = json.loads(oh_json.read_text())
         rows_18a = [
@@ -164,7 +175,7 @@ def main() -> None:
         rows_18b = [
             ["group", "x", "Ctrl+Merge (µs)"],
             ["__xlabel__", "Nodes (N)", ""],
-            ["__caption__", "", "(b) Ctrl & Merge"],
+            ["__caption__", "", "(b) Synthetic Control and Local Merge"],
             ["__xscale__", "linear", ""],
         ]
         for sk, sdisp in scene_disp:

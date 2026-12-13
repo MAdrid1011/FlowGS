@@ -113,6 +113,7 @@ def schedule_far_offload(
     min_patch_share: float = 0.35,
     return_patch_ms: float = 0.0019,
     startup_merge_ms: float = 0.11,
+    candidate_mask: np.ndarray | None = None,
 ):
     """
     Sec 5.2 Water-Fill Patch-First (or Splat-Agnostic for ablation) 1-hop far-stage task offloading.
@@ -126,6 +127,7 @@ def schedule_far_offload(
     moved = np.zeros(ntiles, dtype=bool)
     n_migrated = 0
 
+    advertised = np.ones(ntiles, dtype=bool) if candidate_mask is None else candidate_mask
     if not patch_first:
         # True Splat-Agnostic baseline (Fig. 11b): balances predicted GPU compute cycles
         # without patch-vs-splat bandwidth awareness.
@@ -136,7 +138,7 @@ def schedule_far_offload(
             dst = int(np.argmin(node_load))
             if src == dst or (node_load[src] - node_load[dst]) <= 1.0e5:
                 break
-            cand = np.where((own_far == src) & (~moved) & (tile_cost > 4.0e4))[0]
+            cand = np.where((own_far == src) & advertised & (~moved) & (tile_cost > 4.0e4))[0]
             if len(cand) == 0:
                 break
             feas = cand[tile_cost[cand] < (node_load[src] - node_load[dst]) * 0.95]
@@ -215,14 +217,14 @@ def schedule_far_offload(
 
         c_si = costs_list[si]
         # Strict Sec 5.2 Patch-First: migrate ONLY tiles carrying far-stage pre-blended 2KB patches
-        cand = np.where((own_far == src) & (~moved) & (c_si > ret_unit * 0.9) & (patch_list[si] > 0))[0]
+        cand = np.where((own_far == src) & advertised & (~moved) & (c_si > ret_unit * 0.9) & (patch_list[si] > 0))[0]
         if len(cand) == 0:
-            cand = np.where((own_far == src) & (~moved) & (c_si > ret_unit * 0.9) & (tot_patch > 0))[0]
+            cand = np.where((own_far == src) & advertised & (~moved) & (c_si > ret_unit * 0.9) & (tot_patch > 0))[0]
         if len(cand) == 0:
             break
 
         c_mat = np.stack([costs_list[k][cand] for k in range(S)], axis=0)
-        new_dst = node_s[:, dst:dst + 1] + c_mat
+        new_dst = node_s[:, dst:dst + 1] + c_mat + ret_unit
         safe_all = np.all(new_dst < peaks - peak_pad, axis=0) & (new_dst[si] + base_margin < node_s[si, src])
         if not np.any(safe_all):
             break
@@ -233,7 +235,7 @@ def schedule_far_offload(
         own_far[best] = dst
         for k in range(S):
             node_s[k, src] -= costs_list[k][best]
-            node_s[k, dst] += costs_list[k][best]
+            node_s[k, dst] += costs_list[k][best] + ret_unit
         is_donor[src] = True
         is_helper[dst] = True
         moved[best] = True

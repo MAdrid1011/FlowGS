@@ -9,6 +9,7 @@ MASTER_PORT="${MASTER_PORT:-29500}"
 DATA_ROOT="${FLOWGS_DATA_ROOT:-./data}"
 PY="${FLOWGS_PYTHON:-python3}"
 cd "$(dirname "$0")/.."
+export FLOWGS_RESULTS_DIR="${FLOWGS_RESULTS_DIR:-results/distributed-v2}"
 
 TORCHRUN_ARGS=(
   --nnodes="${NNODES}"
@@ -23,24 +24,24 @@ torchrun "${TORCHRUN_ARGS[@]}" benchmarks/run_e2e_and_ablation.py \
   --data_root "${DATA_ROOT}" \
   --scenes bicycle garden stump treehill flowers drjohnson \
   --max_views 0 --M 128 --W 4 --trials 5 --concurrent_views 16 --audit \
-  --out results/e2e_and_ablation.json
+  --out "${FLOWGS_RESULTS_DIR}/e2e_and_ablation.json"
 
 echo "=== [2/4] Sensitivity (M, W, Offload [all views], Beta), Scale-N, Scale-BW & Resolution Scaling (HD-4K) ==="
 torchrun "${TORCHRUN_ARGS[@]}" benchmarks/run_sens_and_scale.py \
   --data_root "${DATA_ROOT}" \
   --scenes bicycle garden drjohnson \
   --num_views 12 --trials 5 --mode all --bw_label "${BW_LABEL:-10}" \
-  --out results/sens_and_scale.json
+  --out "${FLOWGS_RESULTS_DIR}/sens_and_scale.json"
 
 echo "=== [3/4] 1x-8x Gaussian Density Stress Test (up to 49.1M) & Overhead Scaling ==="
 torchrun "${TORCHRUN_ARGS[@]}" benchmarks/run_scale_gauss.py \
-  --data_root "${DATA_ROOT}" --out results/scale_gauss.json
+  --data_root "${DATA_ROOT}" --out "${FLOWGS_RESULTS_DIR}/scale_gauss.json"
 torchrun "${TORCHRUN_ARGS[@]}" benchmarks/run_overhead_scaling.py \
-  --data_root "${DATA_ROOT}" --out results/overhead_scaling.json
+  --data_root "${DATA_ROOT}" --out "${FLOWGS_RESULTS_DIR}/overhead_scaling.json"
 
 if [ "${NODE_RANK}" -eq 0 ]; then
   echo "=== [4/4] Exporting Paper Summary CSVs ==="
-  "$PY" benchmarks/export_golden_csvs.py
+  "$PY" benchmarks/export_golden_csvs.py --input "${FLOWGS_RESULTS_DIR}/e2e_and_ablation.json"
   "$PY" benchmarks/export_sens_scale_csvs.py
 fi
 echo "=== [DONE] Multi-node cluster reproduction complete! ==="

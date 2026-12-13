@@ -569,13 +569,14 @@ void launch_unified_hybrid_compositor(
     }
 }
 
+template <typename PatchT>
 __global__ void associative_merge_kernel(
     const int H,
     const int W,
     const int tile_w,
     const int num_migrated,
     const int32_t* __restrict__ migrated_tile_ids, // [K]
-    const __half* __restrict__ far_patch_rgba,     // [K, 256, 4] (C_far_r, C_far_g, C_far_b, T_far)
+    const PatchT* __restrict__ far_patch_rgba,     // [K, 256, 4] (C_far_r, C_far_g, C_far_b, T_far)
     float* __restrict__ state_rgba,                // [H, W, 4] local (C_0, T_0) updated in-place
     float* __restrict__ out_rgb                    // [H, W, 3] final RGB
 ) {
@@ -598,10 +599,10 @@ __global__ void associative_merge_kernel(
     float t0   = state_rgba[s_idx + 3];
 
     int p_idx = (k * 256 + tid) * 4;
-    float cf_r = __half2float(far_patch_rgba[p_idx + 0]);
-    float cf_g = __half2float(far_patch_rgba[p_idx + 1]);
-    float cf_b = __half2float(far_patch_rgba[p_idx + 2]);
-    float tf   = __half2float(far_patch_rgba[p_idx + 3]);
+    float cf_r = patch_to_float<PatchT>(far_patch_rgba[p_idx + 0]);
+    float cf_g = patch_to_float<PatchT>(far_patch_rgba[p_idx + 1]);
+    float cf_b = patch_to_float<PatchT>(far_patch_rgba[p_idx + 2]);
+    float tf   = patch_to_float<PatchT>(far_patch_rgba[p_idx + 3]);
 
     float cr = c0_r + t0 * cf_r;
     float cg = c0_g + t0 * cf_g;
@@ -631,13 +632,18 @@ void launch_associative_merge(
     dim3 grid(k);
     dim3 block(16, 16);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    associative_merge_kernel<<<grid, block, 0, stream>>>(
-        H, W, tile_w, k,
-        migrated_tile_ids.data_ptr<int32_t>(),
-        reinterpret_cast<const __half*>(far_patch_rgba.data_ptr<at::Half>()),
-        state_rgba.data_ptr<float>(),
-        out_rgb.data_ptr<float>()
-    );
+    TORCH_CHECK(far_patch_rgba.is_contiguous() && far_patch_rgba.numel() == k * 256 * 4,
+                "Expected one contiguous RGBA tile per migrated tile");
+    if (far_patch_rgba.scalar_type() == at::kFloat) {
+        associative_merge_kernel<float><<<grid, block, 0, stream>>>(
+            H, W, tile_w, k, migrated_tile_ids.data_ptr<int32_t>(),
+            far_patch_rgba.data_ptr<float>(), state_rgba.data_ptr<float>(), out_rgb.data_ptr<float>());
+    } else {
+        associative_merge_kernel<__half><<<grid, block, 0, stream>>>(
+            H, W, tile_w, k, migrated_tile_ids.data_ptr<int32_t>(),
+            reinterpret_cast<const __half*>(far_patch_rgba.data_ptr<at::Half>()),
+            state_rgba.data_ptr<float>(), out_rgb.data_ptr<float>());
+    }
 }
 
 void launch_preblend_patches_retinags(

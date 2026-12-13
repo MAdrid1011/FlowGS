@@ -225,6 +225,7 @@ def select_hybrid_representation(
     global_intervals: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     precomputed_excl_bounds: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     audit_overselection: bool = False,
+    audit_tile_owner: torch.Tensor | None = None,
 ):
     """
     Classify each active intersection into:
@@ -414,8 +415,10 @@ def select_hybrid_representation(
     overselect_groups = 0
     total_remote_groups = 0
     overselect_excess_bytes = 0.0
-    if audit_overselection and bool(is_remote.any().item()):
-        r_idx = torch.where(is_remote)[0]
+    if audit_overselection and audit_tile_owner is not None:
+        t_owner = audit_tile_owner[itiles]
+    if audit_overselection and bool((g_node != t_owner).any().item()):
+        r_idx = torch.where(g_node != t_owner)[0]
         r_fid = fid[r_idx].long()
         r_sh = g_shard[r_idx].long()
         r_dst = t_owner[r_idx].long()
@@ -435,10 +438,13 @@ def select_hybrid_representation(
         u_p_sd = torch.empty(int(u_p_inv.max().item()) + 1, dtype=torch.long, device=dev)
         u_p_sd.scatter_(0, u_p_inv, inv_sd)
         pure_patch_b = torch.bincount(u_p_sd, minlength=total_remote_groups).float() * b_patch
-        # Hybrid bytes: unique non-core splats * B_splat + unique core patches * B_patch
+        # Normal records share a bbox per destination. Each fallback is instead
+        # an exact single-tile record, even for an otherwise shared Gaussian.
         hyb_b = torch.zeros(total_remote_groups, dtype=torch.float32, device=dev)
-        if bool((~r_icp).any().item()):
-            ns_m = ~r_icp
+        fallback = isect_is_cand[r_idx] & ~r_icp
+        hyb_b += torch.bincount(inv_sd[fallback], minlength=total_remote_groups).float() * b_splat
+        ns_m = ~r_icp & ~fallback
+        if bool(ns_m.any().item()):
             _, u_ns_inv = torch.unique(sd_keys[ns_m] * (int(fid.max().item()) + 1) + r_fid[ns_m], return_inverse=True)
             u_ns_sd = torch.empty(int(u_ns_inv.max().item()) + 1, dtype=torch.long, device=dev)
             u_ns_sd.scatter_(0, u_ns_inv, inv_sd[ns_m])

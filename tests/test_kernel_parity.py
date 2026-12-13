@@ -36,7 +36,7 @@ from flowgs.stage_pipeline import run_depth_stage, make_cam_params_tensor, expan
 from flowgs.transmittance_sched import hybrid_2d_base_partition, static_grid_owners
 
 
-def test_associative_merge_exactness(ext):
+def test_associative_merge_exactness(ext, dtype=torch.float16):
     torch.manual_seed(2026)
     H, W = 64, 64
     tw = W // 16
@@ -45,19 +45,19 @@ def test_associative_merge_exactness(ext):
     t0 = torch.rand((H, W, 1), device="cuda", dtype=torch.float32) * 0.8 + 0.1
     state = torch.cat([c0, t0], dim=-1).contiguous()
     out_rgb = torch.zeros((H, W, 3), device="cuda", dtype=torch.float32)
-    far_fp16 = torch.rand((ntiles, 256, 4), device="cuda", dtype=torch.float16) * 0.5
+    far_patch = torch.rand((ntiles, 256, 4), device="cuda", dtype=dtype) * 0.5
     tids = torch.arange(ntiles, dtype=torch.int32, device="cuda")
 
-    # Ground-truth Porter-Duff associativity in FP32 from exact FP16 decoded values
-    far_f32 = far_fp16.float().reshape(H // 16, tw, 16, 16, 4).permute(0, 2, 1, 3, 4).reshape(H, W, 4)
+    # Ground-truth Porter-Duff associativity in FP32 from the decoded return values
+    far_f32 = far_patch.float().reshape(H // 16, tw, 16, 16, 4).permute(0, 2, 1, 3, 4).reshape(H, W, 4)
     exp_rgb = c0 + t0 * far_f32[:, :, :3]
     exp_t = t0[:, :, 0] * far_f32[:, :, 3]
 
-    ext.launch_associative_merge(H, W, tw, tids, far_fp16, state, out_rgb)
+    ext.launch_associative_merge(H, W, tw, tids, far_patch, state, out_rgb)
     torch.cuda.synchronize()
     max_rgb_err = float((out_rgb - exp_rgb).abs().max().item())
     max_t_err = float((state[:, :, 3] - exp_t).abs().max().item())
-    print(f"[PASS] Associative merge: max_rgb_err={max_rgb_err:.2e}, max_T_err={max_t_err:.2e}")
+    print(f"[PASS] Associative merge ({dtype}): max_rgb_err={max_rgb_err:.2e}, max_T_err={max_t_err:.2e}")
     assert max_rgb_err < 1.2e-7 and max_t_err < 1.2e-7
 
 
@@ -303,6 +303,7 @@ def test_scene_differential_parity(ext, scene_dir: Path):
 def main():
     ext = load_flowgs_ext()
     test_associative_merge_exactness(ext)
+    test_associative_merge_exactness(ext, torch.float32)
     test_oblique_interval_and_o1_bbox_clamp()
     data_root = Path(os.environ.get("FLOWGS_DATA_ROOT", "./data"))
     scene_dir = data_root / "bicycle"

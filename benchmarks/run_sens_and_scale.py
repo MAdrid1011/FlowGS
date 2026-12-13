@@ -33,6 +33,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from csrc.build_ext import load_flowgs_ext
+from flowgs.provenance import resume_sweep
 from flowgs.io_utils import load_ply, load_test_views
 from benchmarks.run_cluster_distributed import (
     init_distributed,
@@ -45,6 +46,7 @@ def summarize_rows(rows: list[dict]) -> dict:
     arr = np.array([r["med_ms"] for r in rows], dtype=np.float64)
     return {
         "num_views": len(rows),
+        "trials_by_view": [r["trial_audit"] for r in rows],
         "k1_med_ms": float(np.median(arr)),
         "k1_p95_ms": float(np.percentile(arr, 95)),
         "k1_p99_ms": float(np.percentile(arr, 99)),
@@ -71,10 +73,7 @@ def main():
     out_p = Path(args.out)
 
     # Merge into existing sens_and_scale.json across multi-size (4/8/16/32) and multi-rate (5/10/25/40 GbE) runs
-    if rank == 0 and out_p.exists():
-        out = json.loads(out_p.read_text())
-    else:
-        out = {}
+    out = resume_sweep(out_p, rank)
     out["world_size"] = N
     out["config"] = vars(args)
     for k in ["sens_M", "sens_W", "sens_offload", "sens_beta", "scale_N", "scale_bw", "scale_res"]:

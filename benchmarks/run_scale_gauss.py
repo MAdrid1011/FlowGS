@@ -28,6 +28,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from csrc.build_ext import load_flowgs_ext
+from flowgs.provenance import runtime_metadata
 from flowgs.io_utils import load_ply, load_test_views
 from benchmarks.run_cluster_distributed import (
     init_distributed,
@@ -69,7 +70,7 @@ def main():
     rank, N = init_distributed()
     ext = load_flowgs_ext()
     data_root = Path(args.data_root)
-    out = {"world_size": N, "config": vars(args), "scale_gauss": {}}
+    out = {**runtime_metadata(), "world_size": N, "config": vars(args), "scale_gauss": {}}
 
     with torch.no_grad():
         for scene in args.scenes:
