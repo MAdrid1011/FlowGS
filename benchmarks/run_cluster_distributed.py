@@ -1385,6 +1385,8 @@ def benchmark_distributed_view(
             local_fe = (t_after_fe - t_frame0) * 1000.0
             local_ctrl = max(0.0, sync_wait_ms_acc + return_merge_ms)
             rem_ms = max(0.0, local_ms - local_fe - local_ctrl)
+            total_be_all = sum(float(es.elapsed_time(ee)) for _, es, ee in rast_events)
+            total_pb_all = sum(float(es.elapsed_time(ee)) for _, es, ee in pb_events)
             if async_pipeline and W_stages > 1:
                 # Exposed GPU events on critical path: Stages 0 and W-1
                 exposed_be_ms = sum(
@@ -1399,13 +1401,13 @@ def benchmark_distributed_view(
                 )
             else:
                 # Unified GPU-event timing across all stages for non-pipelined baselines
-                exposed_be_ms = sum(float(es.elapsed_time(ee)) for _, es, ee in rast_events)
-                exposed_pb_ms = sum(float(es.elapsed_time(ee)) for _, es, ee in pb_events)
+                exposed_be_ms = total_be_all
+                exposed_pb_ms = total_pb_all
             local_be = min(rem_ms, max(0.0, exposed_be_ms))
             local_pb = min(max(0.0, rem_ms - local_be), max(0.0, exposed_pb_ms))
             local_comm = max(0.0, rem_ms - local_be - local_pb)
             timing = torch.tensor([local_ms, local_fe, local_pb, local_comm, local_be, local_ctrl,
-                                   sync_wait_ms_acc, *interval_waits], dtype=torch.float64)
+                                   sync_wait_ms_acc, total_be_all, total_pb_all, *interval_waits], dtype=torch.float64)
             all_timings = [torch.empty_like(timing) for _ in range(N)]
             dist.all_gather(all_timings, timing)
             rank_ms = [float(t[0]) for t in all_timings]
@@ -1439,7 +1441,8 @@ def benchmark_distributed_view(
             dead_pct_last = float(dead_pct)
             trial_audit.append(dict(
                 rank_ms=rank_ms, slowest_rank=slowest, frame_ms=critical[0],
-                route_apply_ms=critical[6], interval_exchange_ms=critical[7:],
+                route_apply_ms=critical[6], total_be_ms=critical[7], total_pb_ms=critical[8],
+                interval_exchange_ms=critical[9:],
                 predicted_patch_groups=predicted, candidate_tiles=n_advertised,
                 n_migrated=n_migrated, migrated_core_patches=actual,
                 forecast_bytes=forecasts, interval_bytes=intervals, return_bytes=returned,
@@ -2128,7 +2131,7 @@ def main():
             target_w = min(args.target_w, 640)
         else:
             sdir = data_root / scene
-            # Load PLY on CPU for non-rank-0 workers so only rank's 1/N shards ever occupy GPU HBM
+            # Load PLY on CPU for non-rank-0 workers so only rank's 1/N shards occupy device memory
             means, quats, scales, opacities, sh = load_ply(
                 str(sdir / "point_cloud.ply"), device=("cuda" if rank == 0 else "cpu")
             )

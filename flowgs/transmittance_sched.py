@@ -81,7 +81,7 @@ def predict_remaining_load(
     Sec 5.1 exact piecewise remaining-load prediction model:
       W_rem(tau) = 0                                                if T^(0)_max <= eps
                  = (beta + (1 - beta) * sqrt(T^(0)_max)) * (n_s + gamma * n_p) otherwise
-    Scaled to GPU hardware cycles using Stage-0 measured per-token rate + active tile HBM overhead.
+    Scaled to GPU hardware cycles using Stage-0 measured per-token rate + active tile memory overhead.
     """
     skip_bitmap = t_w0 <= eps
     has_far = (rem_splat_cnt + rem_patch_cnt) > 0

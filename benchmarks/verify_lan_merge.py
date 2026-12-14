@@ -7,7 +7,7 @@ Live Multi-Board Jetson AGX Orin Pairwise Ethernet Patch-Transfer & Associative 
 2) Executes a real cross-board associative far-patch offload round-trip:
    - Peer (Node 1 / server) renders/packs a 2 KB FP16 far patch (C_far, T_far) for a tile
      and sends it over Ethernet to Donor (Node 0 / client).
-   - Donor (Node 0 / client) merges the received 2 KB FP16 patch with its local GPU HBM
+   - Donor (Node 0 / client) merges the received 2 KB FP16 patch with its local GPU memory
      (C_0, T_0) via FlowGS CUDA `launch_associative_merge` and verifies exact numerical equivalence.
 """
 from __future__ import annotations

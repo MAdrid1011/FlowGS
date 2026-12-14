@@ -25,7 +25,7 @@ FlowGS/
 │   ├── run_e2e_and_ablation.py    # 16-node 6-scene 138-view E2E performance, quality, breakdown & decoupled ablation driver
 │   ├── run_sens_and_scale.py      # Multi-node sensitivity (M, W, offload, beta) & resolution/cluster/bandwidth scaling driver
 │   ├── run_scale_gauss.py         # Multi-node 1x-8x Gaussian density stress test (up to 49.1M Gaussians / 11.58 GB FP32)
-│   ├── run_overhead_scaling.py    # Multi-node HBM footprint, live Ethernet sync+merge, and offline KD-Tree build profiler
+│   ├── run_overhead_scaling.py    # Multi-node memory footprint, live Ethernet sync+merge, and offline KD-Tree build profiler
 │   ├── verify_lan_merge.py        # Pairwise Ethernet LAN 2 KB FP16 patch transfer & CUDA associative merge verifier
 │   ├── export_golden_csvs.py      # Export paper E2E, quality, breakdown, ablation & mechanism CSV datasets
 │   └── export_sens_scale_csvs.py  # Export paper scalability & sensitivity CSV datasets
