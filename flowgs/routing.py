@@ -8,15 +8,21 @@ from .amortized_selector import select_hybrid_representation
 
 
 def predict_far_counts(fid, tiles, shards, stages, shard_to_node, base, pv, n_nodes,
-                       far_start, num_stages, mode):
+                       far_start, num_stages, mode, *, per_stage: bool = False):
     """Count splat intersections and distinct remote patch candidates *before* interval fallback.
 
     A shard spanning two stages is tested twice. Combining stages before selection
-    would allow two subthreshold groups to create a phantom patch.
+    would allow two subthreshold groups to create a phantom patch. When ``per_stage``
+    is True, preserves separate counts for each far stage ``w in [far_start, num_stages)``
+    with shape ``(ntiles, S, 2)`` so Stage-0 sync enforces per-stage bottleneck bounds.
     """
     ntiles = base.numel()
-    counts = torch.zeros((ntiles, 2), dtype=torch.long, device=base.device)
-    for w in range(far_start, num_stages):
+    n_far = max(1, num_stages - far_start)
+    if per_stage:
+        counts = torch.zeros((ntiles, n_far, 2), dtype=torch.long, device=base.device)
+    else:
+        counts = torch.zeros((ntiles, 2), dtype=torch.long, device=base.device)
+    for idx, w in enumerate(range(far_start, num_stages)):
         active = stages == w
         t, sh = tiles[active].long(), shards[active].long()
         if not t.numel():
@@ -28,13 +34,19 @@ def predict_far_counts(fid, tiles, shards, stages, shard_to_node, base, pv, n_no
         )
         patch = sel["isect_in_core_patch"]
         groups = torch.unique(sh[patch] * ntiles + t[patch])
-        counts[:, 0] += torch.bincount(t[~patch], minlength=ntiles)
-        counts[:, 1] += torch.bincount(groups % ntiles, minlength=ntiles)
+        s_cnt = torch.bincount(t[~patch], minlength=ntiles)
+        p_cnt = torch.bincount(groups % ntiles, minlength=ntiles)
+        if per_stage:
+            counts[:, idx, 0] += s_cnt
+            counts[:, idx, 1] += p_cnt
+        else:
+            counts[:, 0] += s_cnt
+            counts[:, 1] += p_cnt
     return counts.cpu().numpy()
 
 
 def attach_far_counts(buffers, counts, owners, rank):
-    """Prefix each peer's S0 stream with two uint16 counts (4 B/tile) per home tile, in tile order."""
+    """Prefix each peer's S0 stream with two uint16 counts (4 B/tile/far-stage) per home tile."""
     clipped = np.clip(counts, 0, np.iinfo(np.uint16).max).astype(np.uint16)
     out = list(buffers)
     sent = 0
@@ -50,8 +62,12 @@ def attach_far_counts(buffers, counts, owners, rank):
 def split_far_counts(received, lengths, counts, owners, rank):
     """Restore S0 splats and the owner's compute counts, patch counts and remote splat counts."""
     mine = owners == rank
-    size = int(mine.sum()) * 4
-    remote = np.zeros((size // 4, 2), dtype=np.int64)
+    n_mine = int(mine.sum())
+    per_stage = counts.ndim == 3
+    n_far = counts.shape[1] if per_stage else 1
+    bytes_per_tile = 4 * n_far
+    size = n_mine * bytes_per_tile
+    remote = np.zeros((n_mine, n_far, 2) if per_stage else (n_mine, 2), dtype=np.int64)
     splats = []
     for src, chunk in enumerate(received.split(lengths)):
         if src == rank:
@@ -60,10 +76,17 @@ def split_far_counts(received, lengths, counts, owners, rank):
             continue
         if chunk.numel() < size or (chunk.numel() - size) % 48:
             raise ValueError("Invalid Stage-0 work header or splat record size")
-        remote += chunk[:size].numpy().view(np.uint16).reshape(-1, 2).astype(np.int64)
+        hdr = chunk[:size].numpy().view(np.uint16)
+        hdr = hdr.reshape(n_mine, n_far, 2) if per_stage else hdr.reshape(n_mine, 2)
+        remote += hdr.astype(np.int64)
         splats.append(chunk[size:])
     total = np.zeros_like(counts, dtype=np.int64)
     total[mine] = counts[mine] + remote
+    if per_stage:
+        rx_splats = np.zeros((len(owners), n_far), dtype=np.int64)
+        rx_splats[mine] = remote[:, :, 0]
+        flat = torch.cat(splats) if splats else received[:0]
+        return flat, (total[:, :, 0], total[:, :, 1], rx_splats)
     rx_splats = np.zeros(len(owners), dtype=np.int64)
     rx_splats[mine] = remote[:, 0]
     flat = torch.cat(splats) if splats else received[:0]

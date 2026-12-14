@@ -173,10 +173,11 @@ def main():
         with open(CSV_DIR / "fig9b_lower_bound.csv", "w", newline="") as f:
             csv.writer(f).writerows(rows_9b_lb)
 
-    # 4) Fig. 10 (Paper Fig. 11): Clean 5-step self-ablation normalized to Spatial Base (b0_interleave),
-    #    explicitly including fixed-W=4 synchronous control (+Pipe-S) vs. async (+Pipe).
+    # 4) Fig. 10 (Paper Fig. 12): Clean 6-step decoupled ablation normalized to Spatial Base (b0_interleave),
+    #    including Sched-Only (staged pure-splat dynamic scheduling without hybrid) and fixed-W=4 sync (+Pipe-S).
     ab_paper = [
         ("b0_interleave", "Base"),
+        ("m2_sched_only", "+Sched"),
         ("m1_amort", "+Hybrid"),
         ("m1_pipe_sync", "+Pipe-S"),
         ("m1_pipe", "+Pipe"),
@@ -206,6 +207,7 @@ def main():
         ("grendel", "Count-2D"),
         ("b0_interleave", "Base"),
         ("b0_hybrid2d", "+Hybrid2D"),
+        ("m2_sched_only", "+Sched-Only"),
         ("m1_amort", "+Hybrid"),
         ("m1_pipe_sync", "+Pipe-Sync"),
         ("m1_pipe", "+Pipe"),

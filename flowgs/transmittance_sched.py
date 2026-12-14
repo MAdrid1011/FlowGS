@@ -185,12 +185,7 @@ def schedule_far_offload(
         headroom = peaks - node_s
         dst_score = headroom[si] + 0.5 * headroom.min(axis=0)
         dst_score[src] = -1e18
-        dst_score[is_donor] = -1e18  # Strict 1-hop bipartite donor -> helper roles
-        dst = int(np.argmax(dst_score))
-        if dst_score[dst] <= -1e17:
-            break
-        if (node_s[si, src] - node_s[si, dst]) <= base_margin:
-            break
+        dst_score[is_donor] = -1e18  # Strict 1-hop bipartite donor -> target roles
 
         c_si = costs_list[si]
         if patch_first:
@@ -205,11 +200,24 @@ def schedule_far_offload(
             break
 
         c_mat = np.stack([costs_list[k][cand] for k in range(S)], axis=0)
-        new_dst = node_s[:, dst:dst + 1] + c_mat + ret_unit
-        safe_all = np.all(new_dst < peaks - peak_pad, axis=0) & (new_dst[si] + base_margin < node_s[si, src])
-        if not np.any(safe_all):
+        chosen_dst = -1
+        chosen_v_idx = None
+        for dst_cand in np.argsort(-dst_score, kind="stable"):
+            dst_i = int(dst_cand)
+            if dst_score[dst_i] <= -1e17:
+                break
+            if (node_s[si, src] - node_s[si, dst_i]) <= base_margin:
+                continue
+            new_dst = node_s[:, dst_i:dst_i + 1] + c_mat + ret_unit
+            safe_all = np.all(new_dst < peaks - peak_pad, axis=0) & (new_dst[si] + base_margin < node_s[si, src])
+            if np.any(safe_all):
+                chosen_dst = dst_i
+                chosen_v_idx = np.where(safe_all)[0]
+                break
+        if chosen_dst < 0 or chosen_v_idx is None:
             break
-        v_idx = np.where(safe_all)[0]
+        dst = chosen_dst
+        v_idx = chosen_v_idx
         score = c_si[cand[v_idx]] * (1.0 + 3.0 * patch_share[cand[v_idx]]) if patch_first else c_si[cand[v_idx]]
         best = cand[v_idx[int(np.argmax(score))]]
 

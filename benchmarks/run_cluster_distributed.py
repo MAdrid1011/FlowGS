@@ -582,18 +582,31 @@ def pack_stage0_sync_compact(
     patch_first: bool = True,
 ) -> torch.Tensor:
     """
-    Pack Sec. 5.2 exact compact Stage-0 control payload (`ceil(ntiles/8) + 8*N + 4*k_budget` bytes,
-    ~3.2 KB on Full-HD Bicycle) into a single uint8/int32-aligned buffer for one hidden non-blocking
-    `dist.all_reduce(SUM, async_op=True)` overlapped with Stage 1:
-      - `[0 : skip_bytes]`: 1-bit per-tile skip bitmap (`T_max <= 1e-4`), set exclusively by tile's home rank.
-      - `[skip_bytes : skip_bytes + 8*N]`: per-node `(pred_gpu_us, rem_rx_us)` int32 microseconds (8 B/node).
-      - `[skip_bytes + 8*N : total]`: per-rank top patch-bearing straggler tile descriptors
-        `(tile_id + 1: u16, patch flag + cost_us: u16)` (4 B/candidate, total `k_budget` slots partitioned across N ranks).
+    Pack Sec. 5.2 compact Stage-0 control payload into one uint8/int32-aligned buffer for
+    a single hidden `dist.all_reduce(SUM, async_op=True)` overlapped with Stage 1:
+      - `[0 : skip_bytes]`: 1-bit per-tile skip bitmap (`T_max <= 1e-4`), set by tile's home rank.
+      - Per-stage per-node `(pred_gpu_us, rem_rx_us)` int32 microseconds (`8 * n_far` B/node).
+      - Top-`k_per_rank` straggler candidate slots (`(1 + n_far) * 2` B/candidate):
+        `u16[0] = tile_id + 1`, `u16[1 + s] = (min(15, patch_cnt_s) << 12) | q_8us_s`.
+    Supports both 1D aggregate inputs (`n_far = 1`) and 2D per-stage inputs (`n_far = W - 2`).
     """
     skip_bytes = math.ceil(ntiles / 8.0)
     k_budget = int(round(ntiles * offload_frac))
     k_per_rank = math.ceil(k_budget / float(N))
     k_slots = k_per_rank * N
+
+    rem_s_arr = np.asarray(rem_s_est, dtype=np.float64)
+    rem_p_arr = np.asarray(rem_p_est, dtype=np.float64)
+    per_stage = rem_s_arr.ndim == 2
+    n_far = rem_s_arr.shape[1] if per_stage else 1
+    if not per_stage:
+        rem_s_2d = rem_s_arr[:, None]
+        rem_p_2d = rem_p_arr[:, None]
+        rx_s_2d = rem_s_2d if rx_splats is None else np.asarray(rx_splats, dtype=np.float64)[:, None]
+    else:
+        rem_s_2d = rem_s_arr
+        rem_p_2d = rem_p_arr
+        rx_s_2d = rem_s_2d if rx_splats is None else np.asarray(rx_splats, dtype=np.float64)
 
     # 1) Exact 1-bit skip bitmap for rank's owned home tiles
     my_tiles = np.where(own_base_np == rank)[0]
@@ -602,54 +615,65 @@ def pack_stage0_sync_compact(
     if len(dead_my) > 0:
         np.bitwise_or.at(skip_u8, dead_my >> 3, (1 << (dead_my & 7)).astype(np.uint8))
 
-    # 2) Home-rank Stage-0 load prediction + measured GPU cycle-to-ms & RX ms conversion
-    pred_cyc_loc, _ = predict_remaining_load(
-        w0_tmax_loc, rem_s_est, rem_p_est, w0_cyc_loc, w0_tok_loc,
-        beta=beta, gamma=gamma, eps=1e-4,
-    )
+    # 2) Home-rank Stage-0 load prediction per far stage + measured cycle-to-ms & RX ms conversion
     my_cyc_sum = float(w0_cyc_loc[my_tiles].sum())
     ms_per_cyc = (t_rast_w0_ms / max(my_cyc_sum, 1.0)) if my_cyc_sum > 0.0 else 1e-7
-    pred_gpu_ms = pred_cyc_loc * ms_per_cyc
     eff_bytes_per_ms = (eff_bw_gbps * 1e9 / 8.0) / 1e3
-    received_s = rem_s_est if rx_splats is None else rx_splats
-    rem_rx_ms = (received_s * 48.0 + rem_p_est * 2060.0) / max(eff_bytes_per_ms, 1.0)
-    # Zero out dead tiles
+    pred_gpu_2d = np.zeros((ntiles, n_far), dtype=np.float64)
+    rem_rx_2d = np.zeros((ntiles, n_far), dtype=np.float64)
+    for s in range(n_far):
+        pred_cyc_s, _ = predict_remaining_load(
+            w0_tmax_loc, rem_s_2d[:, s], rem_p_2d[:, s], w0_cyc_loc, w0_tok_loc,
+            beta=beta, gamma=gamma, eps=1e-4,
+        )
+        pred_gpu_2d[:, s] = pred_cyc_s * ms_per_cyc
+        rem_rx_2d[:, s] = (rx_s_2d[:, s] * 48.0 + rem_p_2d[:, s] * 2060.0) / max(eff_bytes_per_ms, 1.0)
+
     alive_my = my_tiles[w0_tmax_loc[my_tiles] > 1e-4]
+    node_pair = np.zeros((N, n_far, 2), dtype=np.float32)
+    if len(alive_my) > 0:
+        for s in range(n_far):
+            node_pair[rank, s, 0] = float(pred_gpu_2d[alive_my, s].sum())
+            node_pair[rank, s, 1] = float(rem_rx_2d[alive_my, s].sum())
 
-    node_pair = np.zeros((N, 2), dtype=np.float32)
-    node_pair[rank, 0] = float(pred_gpu_ms[alive_my].sum()) if len(alive_my) > 0 else 0.0
-    node_pair[rank, 1] = float(rem_rx_ms[alive_my].sum()) if len(alive_my) > 0 else 0.0
-
-    # 3) Top-k_per_rank straggler candidate records (4 B each):
-    #    u16[0] = tile_id + 1 (0 means empty)
-    #    u16[1] = (min(15, patch_cnt) << 12) | clamp(round(joint_us / 8), 1, 4095)
-    #    Preserves real quantized per-tile patch count (0..15) and joint cost up to 32.76 ms.
-    cand_u16 = np.zeros((k_slots, 2), dtype=np.uint16)
+    # 3) Top-k_per_rank straggler candidate records (`1 + n_far` uint16 per slot)
+    slot_u16_w = 1 + n_far
+    cand_u16 = np.zeros((k_slots, slot_u16_w), dtype=np.uint16)
     if k_per_rank and len(alive_my) > 0:
-        joint_ms = pred_gpu_ms[alive_my] + rem_rx_ms[alive_my]
-        p_cnt = rem_p_est[alive_my]
-        has_p = p_cnt > 0
-        eligible = np.flatnonzero(has_p if patch_first else (joint_ms > 0))
+        joint_2d = pred_gpu_2d[alive_my] + rem_rx_2d[alive_my]
+        joint_tot = joint_2d.sum(axis=1)
+        p_2d = rem_p_2d[alive_my]
+        p_tot = p_2d.sum(axis=1)
+        has_p = p_tot > 0
+        eligible = np.flatnonzero(has_p if patch_first else (joint_tot > 0))
         if patch_first and len(eligible) > 0:
-            p_share = np.clip((p_cnt * 2060.0 / max(eff_bytes_per_ms, 1.0)) / np.maximum(rem_rx_ms[alive_my], 1e-6), 0.0, 1.0)
-            score = joint_ms * (1.0 + 3.0 * p_share)
+            p_share = np.clip(
+                (p_tot * 2060.0 / max(eff_bytes_per_ms, 1.0)) / np.maximum(rem_rx_2d[alive_my].sum(axis=1), 1e-6),
+                0.0, 1.0,
+            )
+            score = joint_tot * (1.0 + 3.0 * p_share)
         else:
-            score = joint_ms
+            score = joint_tot
         top_ord = eligible[np.argsort(-score[eligible], kind="stable")[:k_per_rank]]
         slot0 = rank * k_per_rank
         for j, idx_m in enumerate(top_ord):
             tid = int(alive_my[idx_m])
-            q_8us = int(np.clip(round(joint_ms[idx_m] * 1000.0 / 8.0), 1, 4095))
-            q_p = int(np.clip(round(float(p_cnt[idx_m])), 0, 15))
             cand_u16[slot0 + j, 0] = np.uint16(tid + 1)
-            cand_u16[slot0 + j, 1] = np.uint16((q_p << 12) | q_8us)
+            for s in range(n_far):
+                js = float(joint_2d[idx_m, s])
+                q_8us = int(np.clip(round(js * 1000.0 / 8.0), 1 if js > 0 else 0, 4095))
+                q_p = int(np.clip(round(float(p_2d[idx_m, s])), 0, 15))
+                cand_u16[slot0 + j, 1 + s] = np.uint16((q_p << 12) | q_8us)
 
     # Disjoint skip bits and candidate slots share a single int32 SUM with node loads in microseconds.
     skip_pad = ((skip_bytes + 3) // 4) * 4
     skip_i32 = np.zeros(skip_pad // 4, dtype=np.int32)
     skip_i32.view(np.uint8)[:skip_bytes] = skip_u8
     node_us_i32 = np.round(node_pair.reshape(-1) * 1000.0).astype(np.int32)
-    cand_i32 = cand_u16.view(np.int32).reshape(-1)
+    cand_flat_u16 = cand_u16.reshape(-1)
+    if cand_flat_u16.size % 2 == 1:
+        cand_flat_u16 = np.concatenate([cand_flat_u16, np.zeros(1, dtype=np.uint16)])
+    cand_i32 = cand_flat_u16.view(np.int32)
     flat_i32 = np.concatenate([skip_i32, node_us_i32, cand_i32])
     return torch.from_numpy(flat_i32.copy())
 
@@ -661,9 +685,10 @@ def unpack_stage0_sync_compact(
     own_base_np: np.ndarray,
     offload_frac: float,
     *,
+    n_far: int = 1,
     candidate_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Unpack the global 3.2 KB compact Stage-0 sync buffer into skip_bitmap and per-tile ms/patch arrays."""
+    """Unpack the compact Stage-0 sync buffer into skip_bitmap and per-stage (or 1D) ms/patch arrays."""
     skip_bytes = math.ceil(ntiles / 8.0)
     skip_pad = ((skip_bytes + 3) // 4) * 4
     n_skip_i32 = skip_pad // 4
@@ -676,46 +701,58 @@ def unpack_stage0_sync_compact(
     tile_ids = np.arange(ntiles, dtype=np.int64)
     skip_bm = ((skip_u8[tile_ids >> 3] >> (tile_ids & 7)) & 1) != 0
 
-    node_us = arr[n_skip_i32:n_skip_i32 + 2 * N].reshape(N, 2).astype(np.float64)
-    node_gpu_ms = node_us[:, 0] / 1000.0
-    node_rx_ms = node_us[:, 1] / 1000.0
+    n_node_i32 = N * n_far * 2
+    node_us = arr[n_skip_i32:n_skip_i32 + n_node_i32].reshape(N, n_far, 2).astype(np.float64)
+    node_gpu_ms = node_us[:, :, 0] / 1000.0
+    node_rx_ms = node_us[:, :, 1] / 1000.0
 
-    cand_u16 = arr[n_skip_i32 + 2 * N:n_skip_i32 + 2 * N + k_slots].view(np.uint16).reshape(k_slots, 2)
-    pred_gpu_ms = np.zeros(ntiles, dtype=np.float64)
-    rem_rx_ms = np.zeros(ntiles, dtype=np.float64)
-    rem_patch_cnt = np.zeros(ntiles, dtype=np.float64)
+    slot_u16_w = 1 + n_far
+    cand_u16_all = arr[n_skip_i32 + n_node_i32:].view(np.uint16)
+    cand_u16 = cand_u16_all[:k_slots * slot_u16_w].reshape(k_slots, slot_u16_w)
+    pred_gpu_ms = np.zeros((ntiles, n_far), dtype=np.float64)
+    rem_rx_ms = np.zeros((ntiles, n_far), dtype=np.float64)
+    rem_patch_cnt = np.zeros((ntiles, n_far), dtype=np.float64)
 
-    # Distribute each node's residual baseline load across its non-candidate alive tiles so node totals match exactly
     cand_tiles_set = np.zeros(ntiles, dtype=bool)
-    cand_gpu_sum = np.zeros(N, dtype=np.float64)
-    cand_rx_sum = np.zeros(N, dtype=np.float64)
+    cand_gpu_sum = np.zeros((N, n_far), dtype=np.float64)
+    cand_rx_sum = np.zeros((N, n_far), dtype=np.float64)
     for slot in range(k_slots):
         tid_p1 = int(cand_u16[slot, 0])
         if tid_p1 <= 0 or tid_p1 > ntiles:
             continue
         tid = tid_p1 - 1
-        raw_q = int(cand_u16[slot, 1])
-        p_cnt_q = (raw_q >> 12) & 0xF
-        joint_ms = ((raw_q & 0x0FFF) * 8.0) / 1000.0
         r_own = int(own_base_np[tid])
-        tot_r = max(node_gpu_ms[r_own] + node_rx_ms[r_own], 1e-6)
-        rx_frac = node_rx_ms[r_own] / tot_r
-        pred_gpu_ms[tid] = joint_ms * (1.0 - rx_frac)
-        rem_rx_ms[tid] = joint_ms * rx_frac
-        rem_patch_cnt[tid] = float(p_cnt_q)
         cand_tiles_set[tid] = True
-        cand_gpu_sum[r_own] += pred_gpu_ms[tid]
-        cand_rx_sum[r_own] += rem_rx_ms[tid]
+        for s in range(n_far):
+            raw_q = int(cand_u16[slot, 1 + s])
+            p_cnt_q = (raw_q >> 12) & 0xF
+            joint_ms = ((raw_q & 0x0FFF) * 8.0) / 1000.0
+            tot_r = max(node_gpu_ms[r_own, s] + node_rx_ms[r_own, s], 1e-6)
+            rx_frac = node_rx_ms[r_own, s] / tot_r
+            pred_gpu_ms[tid, s] = joint_ms * (1.0 - rx_frac)
+            rem_rx_ms[tid, s] = joint_ms * rx_frac
+            rem_patch_cnt[tid, s] = float(p_cnt_q)
+            cand_gpu_sum[r_own, s] += pred_gpu_ms[tid, s]
+            cand_rx_sum[r_own, s] += rem_rx_ms[tid, s]
 
     for r in range(N):
-        rem_g = max(0.0, node_gpu_ms[r] - cand_gpu_sum[r])
-        rem_x = max(0.0, node_rx_ms[r] - cand_rx_sum[r])
         other = np.where((own_base_np == r) & (~skip_bm) & (~cand_tiles_set))[0]
         if len(other) > 0:
-            pred_gpu_ms[other] = rem_g / len(other)
-            rem_rx_ms[other] = rem_x / len(other)
+            for s in range(n_far):
+                rem_g = max(0.0, node_gpu_ms[r, s] - cand_gpu_sum[r, s])
+                rem_x = max(0.0, node_rx_ms[r, s] - cand_rx_sum[r, s])
+                pred_gpu_ms[other, s] = rem_g / len(other)
+                rem_rx_ms[other, s] = rem_x / len(other)
     if candidate_mask is not None:
         candidate_mask[:] = cand_tiles_set
+    if n_far == 1:
+        return (
+            skip_bm,
+            pred_gpu_ms[:, 0],
+            rem_rx_ms[:, 0],
+            rem_patch_cnt[:, 0],
+            node_gpu_ms[:, 0] + node_rx_ms[:, 0],
+        )
     return skip_bm, pred_gpu_ms, rem_rx_ms, rem_patch_cnt, node_gpu_ms + node_rx_ms
 
 
@@ -794,11 +831,12 @@ def start_stage0_splats(buffers, counts, owners, rank):
 
 
 def launch_route(rank, N, owners, tmax, cyc, tokens, far_work, raster_ms, bw_gbps,
-                 fraction, beta, gamma, patch_first=True):
+                 fraction, beta, gamma, patch_first=True, n_far=1):
     """All ranks send disjoint home-tile slots. A skip-only run needs no predictions."""
     n = len(owners)
     if far_work is None:
-        far_work = (np.zeros(n),) * 3
+        shape = (n, n_far) if n_far > 1 else (n,)
+        far_work = (np.zeros(shape),) * 3
     splats, patches, rx_splats = far_work
     packet = pack_stage0_sync_compact(
         rank, N, n, owners, tmax.cpu().numpy().astype(np.float64),
@@ -810,16 +848,28 @@ def launch_route(rank, N, owners, tmax, cyc, tokens, far_work, raster_ms, bw_gbp
     return work, packet
 
 
-def resolve_route(packet, owners, N, fraction, patch_first, gamma, bw_gbps):
+def resolve_route(packet, owners, N, fraction, patch_first, gamma, bw_gbps, n_far=1):
     advertised = np.zeros(len(owners), dtype=bool)
     skip, gpu, rx, patches, _ = unpack_stage0_sync_compact(
-        packet, N, len(owners), owners, fraction, candidate_mask=advertised,
+        packet, N, len(owners), owners, fraction, n_far=n_far, candidate_mask=advertised,
     )
-    far, moved, n, _ = schedule_far_offload(
-        owners, np.zeros(len(owners)), gpu * 1e6, patches, rem_rx_ms=rx,
-        pred_rem_gpu_ms=gpu, num_nodes=N, offload_frac=fraction, patch_first=patch_first,
-        gamma=gamma, candidate_mask=advertised, return_patch_ms=2052 * 8 / (bw_gbps * 0.865e6),
-    )
+    ret_ms = 2052 * 8 / (bw_gbps * 0.865e6)
+    if n_far > 1:
+        stage_costs = [gpu[:, s] + rx[:, s] for s in range(n_far)]
+        stage_patches = [patches[:, s] for s in range(n_far)]
+        stage_rx = [rx[:, s] for s in range(n_far)]
+        far, moved, n, _ = schedule_far_offload(
+            owners, np.zeros(len(owners)), gpu.sum(axis=1) * 1e6, patches.sum(axis=1),
+            stage_costs_list=stage_costs, stage_patch_list=stage_patches, stage_rx_list=stage_rx,
+            num_nodes=N, offload_frac=fraction, patch_first=patch_first,
+            gamma=gamma, candidate_mask=advertised, return_patch_ms=ret_ms,
+        )
+    else:
+        far, moved, n, _ = schedule_far_offload(
+            owners, np.zeros(len(owners)), gpu * 1e6, patches, rem_rx_ms=rx,
+            pred_rem_gpu_ms=gpu, num_nodes=N, offload_frac=fraction, patch_first=patch_first,
+            gamma=gamma, candidate_mask=advertised, return_patch_ms=ret_ms,
+        )
     return skip, far, moved, n, int(advertised.sum())
 
 
@@ -1088,6 +1138,7 @@ def benchmark_distributed_view(
                     sync_work.wait()
                     skip_bm, own_far_np, moved_mask, n_migrated, n_advertised = resolve_route(
                         sync_buf_cpu, own_base_np, N, fraction, patch_first, gamma, bw_gbps,
+                        n_far=max(1, W_stages - far_start_stage),
                     )
                     sync_work = None
                 else:
@@ -1164,7 +1215,8 @@ def benchmark_distributed_view(
                 payload_tx_bytes += s_wire_b
                 if w == 0 and W_stages > 1 and enable_offload and replay_route is None:
                     counts = predict_far_counts(fid, itiles, g_sh, isect_stage, shard_to_node,
-                                                tile_owner_base, pv, N, far_start_stage, W_stages, mode)
+                                                tile_owner_base, pv, N, far_start_stage, W_stages, mode,
+                                                per_stage=(W_stages - far_start_stage > 1))
                 s_work, s_recv_flat, s_lens, f_bytes = start_stage0_splats(s_send_bufs, counts, own_base_np, rank)
                 forecast_bytes += f_bytes
                 total_tx_bytes += f_bytes
@@ -1351,9 +1403,11 @@ def benchmark_distributed_view(
             # Launch NON-BLOCKING compact 3.2 KB single-round Stage-0 route sync hidden behind Stage 1 (w == 1)!
             if w == 0 and W_stages > 1 and (enable_skip or enable_offload) and replay_route is None:
                 if t_idx == trials and far_work is not None:
+                    fw_s = far_work[0].sum(axis=1) if far_work[0].ndim == 2 else far_work[0]
+                    fw_p = far_work[1].sum(axis=1) if far_work[1].ndim == 2 else far_work[1]
                     p_cyc_loc, _ = predict_remaining_load(
                         t_tmax.cpu().numpy().astype(np.float64),
-                        far_work[0], far_work[1],
+                        fw_s, fw_p,
                         t_cyc.cpu().numpy().astype(np.float64),
                         tcnt.cpu().numpy().astype(np.float64),
                         beta=beta, gamma=gamma, eps=1e-4,
@@ -1363,6 +1417,7 @@ def benchmark_distributed_view(
                 sync_work, sync_buf_cpu = launch_route(
                     rank, N, own_base_np, t_tmax, t_cyc, tcnt, far_work,
                     t_rast_w0_ms, bw_gbps, fraction, beta, gamma, patch_first,
+                    n_far=max(1, W_stages - far_start_stage),
                 )
                 sync_payload_bytes_last = sync_buf_cpu.numel() * 4
                 total_tx_bytes += int(round(2.0 * (N - 1) / N * sync_payload_bytes_last))
@@ -1734,6 +1789,7 @@ def benchmark_concurrent_batch(
                     counts = predict_far_counts(
                         req["fid"], req["itiles"], req["g_sh"], req["isect_stage"], shard_to_node,
                         req["tile_owner_base"], pv, N, 2 if W_stages >= 3 else 1, W_stages, mode,
+                        per_stage=(W_stages >= 4),
                     )
             s_work, s_recv_flat, s_lens, _ = start_stage0_splats(s_send_bufs, counts, req["own_base_np"], rank)
         else:
@@ -2002,6 +2058,7 @@ def benchmark_concurrent_batch(
             sync_work, sync_buf_cpu = launch_route(
                 rank, N, own_base_np, t_tmax0, t_cyc0, tcnt0, req.get("far_work"),
                 t_w0_ms, bw_gbps, fraction, beta, gamma,
+                n_far=max(1, W_stages - far_start_stage),
             )
 
         for w in range(1, W_stages):
@@ -2009,6 +2066,7 @@ def benchmark_concurrent_batch(
                 sync_work.wait()
                 skip_bm, own_far_np, _, n_migrated, n_advertised = resolve_route(
                     sync_buf_cpu, own_base_np, N, fraction, True, gamma, bw_gbps,
+                    n_far=max(1, W_stages - far_start_stage),
                 )
                 if enable_skip:
                     req["alive_mask"] = torch.from_numpy(~skip_bm).to(dev)
@@ -2235,6 +2293,7 @@ def main():
                 for ab_name, ab_mode, ab_W, ab_ap, ab_sk, ab_of, ab_pf, ab_beta in [
                     ("b0_interleave", "splat_only", 1,      False, False, False, True,  args.beta),
                     ("b0_hybrid2d",   "splat_only", 1,      False, False, False, True,  args.beta),
+                    ("m2_sched_only", "splat_only", args.W, True,  True,  True,  False, args.beta),
                     ("m1_raw",        "raw_count",  1,      False, False, False, True,  args.beta),
                     ("m1_amort",      "amortized",  1,      False, False, False, True,  args.beta),
                     ("m1_pipe_sync",  "amortized",  args.W, False, False, False, True,  args.beta),

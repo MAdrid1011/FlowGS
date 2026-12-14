@@ -213,6 +213,56 @@ class RuntimeTests(unittest.TestCase):
         self.assertAlmostEqual(float(x_pf.sum()), float(x_ag.sum()), places=3)
         self.assertAlmostEqual(float(g_pf.sum()), float(g_ag.sum()), places=3)
 
+    def test_per_stage_sync_blocks_cross_stage_peak_violation(self):
+        # 2 far stages (Stage 2 and Stage 3), 3 nodes (4 tiles each).
+        # Node 0 is the dominant Stage-2 bottleneck (tile 0 heavy in Stage 2 and moderate in Stage 3).
+        # Node 1 is completely idle in Stage 2 (lowest aggregate load!) but ALREADY at peak in Stage 3.
+        # Node 2 has headroom across BOTH Stage 2 and Stage 3.
+        # Per-stage sync MUST route tile 0 to Node 2 (preserving Stage-3 peak), NOT Node 1!
+        owners = np.array([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2], dtype=np.int32)
+        t = np.ones(12)
+        cyc = np.full(12, 10000.0)
+        tok = np.full(12, 100.0)
+        rs = np.zeros((12, 2), dtype=np.float64)
+        rp = np.zeros((12, 2), dtype=np.float64)
+        # Node 0: dominant Stage-2 straggler (tile 0 = 1800 splats + 8 patches in Stg 2, 800 + 4 patches in Stg 3)
+        rs[0] = [1800.0, 800.0]; rp[0] = [8.0, 4.0]
+        rs[1:4, 0] = 1200.0; rs[1:4, 1] = 100.0
+        # Node 1: nearly empty in Stage 2 (10 each) so aggregate load is lowest,
+        #         but ALREADY the Stage-3 peak (500 each -> 2000 total in Stg 3)!
+        rs[4:8, 0] = 10.0; rs[4:8, 1] = 500.0
+        # Node 2: moderate in Stage 2 (450 each) and light in Stage 3 (100 each) -> higher aggregate than Node 1,
+        #         but safe in BOTH Stage 2 and Stage 3!
+        rs[8:12, 0] = 450.0; rs[8:12, 1] = 100.0
+
+        pkts = [
+            rt.pack_stage0_sync_compact(
+                r, 3, 12, owners, t, cyc, tok, rs, rp, 1.0, 8.65, 0.25, 0.25, 20.0,
+                rx_splats=rs, patch_first=True,
+            )
+            for r in range(3)
+        ]
+        pkt = torch.stack(pkts).sum(0, dtype=torch.int32)
+        skip, far, moved, n_mig, n_adv = rt.resolve_route(pkt, owners, 3, 0.25, True, 20.0, 10.0, n_far=2)
+        self.assertFalse(bool(skip.any()))
+        self.assertGreaterEqual(n_adv, 1)
+        self.assertEqual(n_mig, 1)
+        self.assertTrue(bool(moved[0]))
+        # Tile 0 MUST migrate to Node 2 (safe across both far stages), NOT Node 1 (Stage-3 peak)!
+        self.assertEqual(int(far[0]), 2)
+        # Contrast: aggregate 1-stage sync ignores Node 1's Stage-3 peak and routes tile 0 to Node 1.
+        pkts_agg = [
+            rt.pack_stage0_sync_compact(
+                r, 3, 12, owners, t, cyc, tok, rs.sum(axis=1), rp.sum(axis=1), 1.0, 8.65, 0.25, 0.25, 20.0,
+                rx_splats=rs.sum(axis=1), patch_first=True,
+            )
+            for r in range(3)
+        ]
+        pkt_agg = torch.stack(pkts_agg).sum(0, dtype=torch.int32)
+        _, far_agg, _, n_mig_agg, _ = rt.resolve_route(pkt_agg, owners, 3, 0.25, True, 20.0, 10.0, n_far=1)
+        self.assertEqual(n_mig_agg, 1)
+        self.assertEqual(int(far_agg[0]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
