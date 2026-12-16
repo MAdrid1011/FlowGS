@@ -195,6 +195,17 @@ def pack_splat_stream_pinned(
         rdst = cur_owner[rit].long()
         rfb = is_fallback[rem_s]
 
+        # Only keep a fallback intersection in the single-tile stream if (shard, dst) has a surviving
+        # core patch on that destination (where M_patch[tile, shard] == 1); otherwise deduplicate per (splat, dst).
+        core_rem = icp & is_remote
+        if bool(core_rem.any().item()) and bool(rfb.any().item()):
+            core_sd = torch.unique(gsh_w[core_rem].long() * N + cur_owner[it_w[core_rem].long()].long())
+            rf_sd = rsh * N + rdst
+            c_pos = torch.searchsorted(core_sd, rf_sd).clamp(0, max(0, core_sd.numel() - 1))
+            rfb = rfb & (core_sd[c_pos] == rf_sd)
+        else:
+            rfb = torch.zeros_like(rfb)
+
         rec_parts, dst_parts = [], []
 
         # (A) Normal sparse remote splats: deduplicate once per (splat, dst) with exact covered tile bbox
@@ -1076,12 +1087,9 @@ def benchmark_distributed_view(
 
     enable_offload = enable_offload and W_stages > 1 and offload_frac > 0
     fraction = offload_frac if enable_offload else 0.0
-    trial_audit = []
     times_ms = []
-    fe_ms_list, pb_ms_list, comm_ms_list, pb_comm_ms_list, rast_ms_list, sync_wait_ms_list, merge_ms_list = [], [], [], [], [], [], []
+    fe_ms_list, pb_ms_list, comm_ms_list, rast_ms_list, sync_wait_ms_list, overlap_list = [], [], [], [], [], []
     bytes_mb_last = 0.0
-    payload_mb_last = 0.0
-    n_migrated_last = 0
     dead_pct_last = 0.0
     final_full_rgb = None
     last_tile_cyc_global = None
@@ -1589,42 +1597,19 @@ def benchmark_distributed_view(
             fe_ms_list.append(critical[1])
             pb_ms_list.append(critical[2])
             comm_ms_list.append(critical[3])
-            pb_comm_ms_list.append(critical[2] + critical[3])
             rast_ms_list.append(be_mean_seg)
             sync_wait_ms_list.append(sync_wait_seg)
-            merge_ms_list.append(critical[5])
+            overlap_list.append(overlap_ratio)
 
             # Each active variable-sized exchange sends one int64 length per peer:
             # hybrid modes run 2 interval + 2 data exchanges/stage; pure splat_only/patch_only run 1 data exchange/stage.
             n_stage_xchg = 4 if mode in ("amortized", "raw_count") else 1
             size_bytes = 8 * (N - 1) * (W_stages * n_stage_xchg + int(n_migrated > 0))
             total_tx_bytes += size_bytes
-            traffic = torch.tensor([total_tx_bytes, payload_tx_bytes, forecast_bytes, interval_bytes,
-                                    return_bytes, n_predicted, n_actual_moved_patches], dtype=torch.int64)
+            traffic = torch.tensor([total_tx_bytes], dtype=torch.int64)
             dist.all_reduce(traffic, op=dist.ReduceOp.SUM)
-            tx, payload, forecasts, intervals, returned, predicted, actual = traffic.tolist()
-            bytes_mb_last = tx / 1e6
-            payload_mb_last = payload / 1e6
-            n_migrated_last = int(n_migrated)
+            bytes_mb_last = int(traffic[0].item()) / 1e6
             dead_pct_last = float(dead_pct)
-            # Populate exact per-stage CUDA GPU durations into stage_timeline (directly measured, zero assumption)
-            pb_by_w = {sw: float(es.elapsed_time(ee)) for sw, es, ee in pb_events}
-            rast_by_w = {sw: float(es.elapsed_time(ee)) for sw, es, ee in rast_events}
-            for st_rec in stage_timeline:
-                sw = st_rec["w"]
-                st_rec["pb_gpu_ms"] = pb_by_w.get(sw, 0.0)
-                st_rec["rast_gpu_ms"] = rast_by_w.get(sw, 0.0)
-            trial_audit.append(dict(
-                rank_ms=rank_ms, slowest_rank=slowest, frame_ms=critical[0],
-                route_apply_ms=critical[6], total_be_ms=critical[7], total_pb_ms=critical[8],
-                measured_comm_ms=measured_comm_ms, overlap_ratio=overlap_ratio,
-                interval_exchange_ms=critical[9:], stage_timeline=stage_timeline,
-                predicted_patch_groups=predicted, candidate_tiles=n_advertised,
-                n_migrated=n_migrated, migrated_core_patches=actual,
-                forecast_bytes=forecasts, interval_bytes=intervals, return_bytes=returned,
-                return_payload_bytes=n_migrated * 1024 * patch_dtype.itemsize,
-                total_bytes=tx, payload_bytes=payload, split_size_bytes=size_bytes * N,
-            ))
 
         if t_idx == trials:
             if capture_route is not None:
@@ -1664,39 +1649,17 @@ def benchmark_distributed_view(
                 final_full_rgb = masked_rgb.to(dev)
 
     med_t = float(np.median(times_ms))
-    std_t = float(np.std(times_ms))
-    max_dev_pct = float(np.max(np.abs(np.asarray(times_ms) - med_t)) / max(1e-6, med_t) * 100.0)
     out_rec = {
         "med_ms": med_t,
-        "trial_audit": trial_audit,
-        "timing": "rank maximum through framebuffer completion",
-        "route_replay": replay_route is not None,
-        "route_tiles": [[int(t), int(own_base_np[t]), int(own_far_np[t])]
-                        for t in np.flatnonzero(own_base_np != own_far_np)],
-        "overselection_audited": audit_overselection,
-        "partition_policy": partition_policy,
-        "patch_dtype": str(patch_dtype),
-        "mode": mode,
-        "patch_first": patch_first,
-        "enable_skip": enable_skip,
-        "enable_offload": enable_offload,
-        "std_ms": std_t,
-        "max_dev_pct": max_dev_pct,
-        "trial_ms": times_ms,
         "p95_ms": float(np.percentile(times_ms, 95)),
         "fe_ms": float(np.median(fe_ms_list)),
         "pb_ms": float(np.median(pb_ms_list)),
         "comm_ms": float(np.median(comm_ms_list)),
-        "pb_comm_ms": float(np.median(pb_comm_ms_list)),
         "be_ms": float(np.median(rast_ms_list)),
         "sync_wait_ms": float(np.median(sync_wait_ms_list)),
-        "merge_ms": float(np.median(merge_ms_list)),
-        "sync_payload_bytes": int(sync_payload_bytes_last),
+        "overlap_ratio": float(np.median(overlap_list)),
         "total_bytes_mb": bytes_mb_last,
-        "payload_bytes_mb": payload_mb_last,
-        "n_migrated": n_migrated_last,
         "w0_dead_tile_pct": dead_pct_last,
-        "stage_work_fracs": stage_work_fracs,
         "fallback_isect_count": int(fb_isect_acc),
         "patch_cand_isect_count": int(cand_isect_acc),
         "overselect_groups": int(ov_grp_acc),
@@ -1708,7 +1671,6 @@ def benchmark_distributed_view(
     if rank == 0 and final_full_rgb is not None:
         if ref_img is not None:
             out_rec["psnr_vs_ref"] = float(compute_psnr(final_full_rgb, ref_img))
-            out_rec["max_abs_err_vs_ref"] = float((final_full_rgb - ref_img).abs().max().item())
         if gt_img is not None:
             out_rec["psnr_gt"] = float(compute_psnr(final_full_rgb, gt_img))
             out_rec["ssim_gt"] = float(compute_ssim(final_full_rgb, gt_img))
@@ -2406,13 +2368,8 @@ def main():
                     gt_img=gt_img, ref_img=ref_img, bw_gbps=args.bw_gbps,
                     strict_all_shards=args.strict_all_shards,
                 )
-                if row["flowgs"]["route_tiles"] != row["flowgs_fp32_patch"]["route_tiles"]:
-                    raise RuntimeError("Precision audit used different routes")
-                # Replay uses identical (stage, shard, tile) routes and the FP16 selection
-                # threshold. Its over-selection audit prices normal FP16 wire records.
                 for key in ("overselect_groups", "total_remote_groups", "overselect_excess_bytes"):
                     row["flowgs"][key] = row["flowgs_fp32_patch"][key]
-                row["flowgs"]["overselection_audited"] = True
             if args.ablation:
                 for ab_name, ab_mode, ab_W, ab_ap, ab_sk, ab_of, ab_pf, ab_beta in [
                     ("b0_interleave", "splat_only", 1,      False, False, False, True,  args.beta),

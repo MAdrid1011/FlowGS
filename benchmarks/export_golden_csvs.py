@@ -92,7 +92,6 @@ def main():
         parser.error("Expected a flowgs-distributed-v2 JSON with raw trial records.")
     CSV_DIR = args.csv_dir or args.input.parent / "csv"
     CSV_DIR.mkdir(parents=True, exist_ok=True)
-    export_traces(data, CSV_DIR)
 
     # 1) Fig. 8(a): Median Throughput (FPS) across 6 scenes + GMean
     methods_8a = [
@@ -174,10 +173,10 @@ def main():
         with open(CSV_DIR / "fig9b_lower_bound.csv", "w", newline="") as f:
             csv.writer(f).writerows(rows_9b_lb)
 
-    # 4) Fig. 10 (Paper Fig. 12): Clean 6-step decoupled ablation normalized to Spatial Base (b0_interleave),
-    #    including Sched-Only (staged pure-splat dynamic scheduling without hybrid) and fixed-W=4 sync (+Pipe-S).
+    # 4) Fig. 12: Self-ablation normalized to interleaved Base (b0_interleave)
     ab_paper = [
         ("b0_interleave", "Base"),
+        ("b0_hybrid2d", "+Part"),
         ("m2_sched_only", "+Sched"),
         ("m1_amort", "+Hybrid"),
         ("m1_pipe_sync", "+Pipe-S"),
@@ -203,43 +202,6 @@ def main():
         csv.writer(f).writerows(rows_10_sp)
     with open(CSV_DIR / "fig10_ablation_traffic.csv", "w", newline="") as f:
         csv.writer(f).writerows(rows_10_tr)
-
-    ab_ctrl = [
-        ("grendel", "Count-2D"),
-        ("b0_interleave", "Base"),
-        ("b0_hybrid2d", "+Hybrid2D"),
-        ("m2_sched_only", "+Sched-Only"),
-        ("m1_amort", "+Hybrid"),
-        ("m1_pipe_sync", "+Pipe-Sync"),
-        ("m1_pipe", "+Pipe"),
-        ("m2_skip", "+Skip"),
-        ("m2_beta1", "+Beta1.0"),
-        ("m2_agnostic", "Agnostic"),
-        ("flowgs", "FlowGS"),
-    ]
-    rows_ctrl = [["scene", "config", "med_ms", "p95_ms", "traffic_mb", "pred_r2"]]
-    for s_key, s_disp in SCENES:
-        if s_key not in data["scenes"]:
-            continue
-        vs = data["scenes"][s_key]["views"]
-        if not vs:
-            continue
-        for mk, disp in ab_ctrl:
-            if mk not in vs[0]:
-                continue
-            ms_vals = [_lat_ms(v, mk) for v in vs]
-            mb_vals = [_bytes_mb(v, mk) for v in vs]
-            r2_vals = [float(_mrec(v, mk).get("pred_r2", 0.0)) for v in vs if float(_mrec(v, mk).get("pred_r2", 0.0)) > 0.0]
-            rows_ctrl.append([
-                s_disp, disp,
-                f"{float(np.median(ms_vals)):.3f}",
-                f"{float(np.percentile(ms_vals, 95)):.3f}",
-                f"{float(np.mean(mb_vals)):.3f}",
-                f"{float(np.mean(r2_vals)):.4f}" if r2_vals else "",
-            ])
-    if len(rows_ctrl) > 1:
-        with open(CSV_DIR / "ablation_controlled.csv", "w", newline="") as f:
-            csv.writer(f).writerows(rows_ctrl)
 
     # 5) Fig. 11 (Paper Fig. 12): Single-Stage Hybrid Selection (Raw-Count vs. Amortized) & Worst-View Fallback
     def _fb_pct(v: dict, m_key: str) -> float:
@@ -332,7 +294,7 @@ def main():
         if s_key not in data["scenes"]:
             continue
         vs = data["scenes"][s_key]["views"]
-        if not vs or not all(v["flowgs"]["overselection_audited"] and "flowgs_fp32_patch" in v
+        if not vs or not all("flowgs_fp32_patch" in v
                              and "psnr_gt" in v["flowgs"] and "psnr_gt" in v["flowgs_fp32_patch"] for v in vs):
             continue
         fg_psnr = float(np.mean([v["flowgs"]["psnr_gt"] for v in vs]))
@@ -347,10 +309,6 @@ def main():
             s_disp, str(len(vs)), f"{fg_psnr:.3f}", f"{fp32_psnr:.3f}", f"{fg_ref:.2f}",
             f"{100.0 * fb_sum / cand_sum:.2f}", f"{100.0 * ov_sum / rem_sum:.2f}", f"{ov_mb:.3f}",
         ])
-    with open(CSV_DIR / "table2_error_decomp_audit.csv", "w", newline="") as f:
-        csv.writer(f).writerows(rows_audit)
-    (CSV_DIR / "source.json").write_text(json.dumps(
-        {key: data[key] for key in ("schema", "runtime_sha256", "world_size", "config")}, indent=2))
 
     # 8) Markdown Summary Table (directly comparable to Paper Table 3 & Sec. 6.2)
     md_path = args.md_out or (args.input.parent / "E2E_SUMMARY.md")

@@ -21,7 +21,7 @@ SCENES = [
     ("drjohnson", "(c) DrJohnson"),
 ]
 SCENE_KEYS = ["bicycle", "garden", "drjohnson"]
-METHODS = [("retinags", "RetinaGS"), ("grendel", "Grendel Count-2D"), ("flowgs", "FlowGS")]
+METHODS = [("retinags", "RetinaGS"), ("grendel", "Count-2D"), ("flowgs", "FlowGS")]
 
 
 def write_csv(path: Path, rows: list[list[str]]) -> None:

@@ -108,13 +108,7 @@ def main() -> None:
             peak_alloc_mb = float(torch.cuda.max_memory_allocated()) / 1e6
 
             out["mem_N"].setdefault(sc, {})[str(N)] = {
-                "shard_mb": round(shard_mb, 3),
-                "state_mb": round(state_mb, 3),
-                "rgb_buf_mb": round(rgb_mb, 3),
-                "mask_kb": round(mask_kb, 2),
                 "total_mb": round(shard_mb + state_mb + mask_kb / 1024.0, 3),
-                "live_cuda_alloc_mb": round(live_alloc_mb, 3),
-                "peak_cuda_alloc_mb": round(peak_alloc_mb, 3),
             }
 
             # 2) Live compact Stage-0 control sync (default W=4 -> n_far=2, 4324 B at 1080p) + C++ route solver + CUDA merge
@@ -170,16 +164,12 @@ def main() -> None:
                 torch.cuda.synchronize()
                 mts.append(ev0.elapsed_time(ev1) * 1000.0)
             merge_us = float(np.median(mts))
-            out["ctrl_N"].setdefault(sc, {})[str(N)] = round(sync_us + merge_us, 2)
-            out.setdefault("ctrl_breakdown", {}).setdefault(sc, {})[str(N)] = {
-                "n_far": n_far,
-                "payload_bytes": sync_payload_bytes,
-                "allreduce_us": round(allred_us, 2),
-                "route_solve_cpp_us": round(solve_us, 2),
-                "merge_gpu_us": round(merge_us, 2),
+            out["ctrl_N"].setdefault(sc, {})[str(N)] = {
+                "tree_allreduce_us": round(allred_us, 2),
+                "cpp_solve_us": round(solve_us, 2),
+                "merge_us": round(merge_us, 2),
                 "total_us": round(sync_us + merge_us, 2),
             }
-            out.setdefault("ctrl_payload_bytes", {}).setdefault(sc, {})[str(N)] = sync_payload_bytes
 
             # 3) Offline KD-Tree build time across 1x-8x Gaussian counts (Rank 0)
             out["kd_scale"].setdefault(sc, {})
