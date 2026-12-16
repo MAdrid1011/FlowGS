@@ -85,6 +85,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", type=Path, default=ROOT / "results/e2e_and_ablation.json")
     parser.add_argument("--csv-dir", type=Path)
+    parser.add_argument("--md-out", type=Path, help="Optional Markdown summary table output (default: <input_dir>/E2E_SUMMARY.md)")
     args = parser.parse_args()
     data = json.loads(args.input.read_text())
     if data.get("schema") != "flowgs-distributed-v2" or not data.get("runtime_sha256"):
@@ -350,7 +351,52 @@ def main():
         csv.writer(f).writerows(rows_audit)
     (CSV_DIR / "source.json").write_text(json.dumps(
         {key: data[key] for key in ("schema", "runtime_sha256", "world_size", "config")}, indent=2))
-    print(f"[DONE] Exported paper CSV summaries & audits to {CSV_DIR}")
+
+    # 8) Markdown Summary Table (directly comparable to Paper Table 3 & Sec. 6.2)
+    md_path = args.md_out or (args.input.parent / "E2E_SUMMARY.md")
+    md_lines = [
+        f"# FlowGS End-to-End Evaluation Summary (`world_size={data.get('world_size', '?')}`)",
+        "",
+        "| Method | Geomean FPS | Geomean Scene P95 (ms) | Pooled P95 (ms) | 60-FPS SLO (%) | Mean Traffic (MB) | Avg PSNR (dB) |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for m_key, m_disp in methods_8a:
+        sc_fps, sc_p95, all_lats, all_mb, all_psnr = [], [], [], [], []
+        for s_key, _ in SCENES:
+            if s_key not in data["scenes"]:
+                continue
+            vs = data["scenes"][s_key]["views"]
+            if not vs or (m_key != "single" and m_key not in vs[0]):
+                continue
+            lats = [_lat_ms(v, m_key) for v in vs]
+            sc_fps.append(1000.0 / max(1e-6, float(np.median(lats))))
+            sc_p95.append(float(np.percentile(lats, 95)))
+            all_lats.extend(lats)
+            if m_key != "single":
+                all_mb.append(float(np.mean([_bytes_mb(v, m_key) for v in vs])))
+                if "psnr_gt" in vs[0][m_key]:
+                    all_psnr.append(float(np.mean([v[m_key]["psnr_gt"] for v in vs])))
+        if not sc_fps:
+            continue
+        slo = float(np.mean(np.asarray(all_lats) <= 16.6667) * 100.0)
+        mb_str = "--" if not all_mb else f"{float(np.mean(all_mb)):.2f}"
+        psnr_str = "--" if not all_psnr else f"{float(np.mean(all_psnr)):.2f}"
+        md_lines.append(
+            f"| {m_disp} | {geomean(sc_fps):.1f} | {geomean(sc_p95):.2f} | "
+            f"{float(np.percentile(all_lats, 95)):.2f} | {slo:.1f} | {mb_str} | {psnr_str} |"
+        )
+    if len(rows_audit) > 1:
+        md_lines.extend([
+            "",
+            "## Quality & Over-Selection Audit",
+            "",
+            "| " + " | ".join(rows_audit[0]) + " |",
+            "|" + "|".join(["---"] + ["---:"] * (len(rows_audit[0]) - 1)) + "|",
+        ])
+        for r in rows_audit[1:]:
+            md_lines.append("| " + " | ".join(r) + " |")
+    md_path.write_text("\n".join(md_lines) + "\n")
+    print(f"[DONE] Exported paper CSV summaries to {CSV_DIR} and Markdown table to {md_path}")
 
 
 if __name__ == "__main__":

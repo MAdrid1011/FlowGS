@@ -2209,6 +2209,7 @@ def main():
     p.add_argument("--concurrent_views", type=int, default=1, help="Set K=16 for full W-stage pipelined concurrent serving")
     p.add_argument("--ablation", action="store_true", help="Run full 5-step decoupled ablation")
     p.add_argument("--audit", action="store_true", help="Run FP32-patch error decomposition & Eq. (3) over-selection audit")
+    p.add_argument("--strict_all_shards", action="store_true", help="Include all active sparse/local shards in intra-stage depth-interval scanning")
     p.add_argument("--synthetic", action="store_true", help="Run self-contained synthetic 3DGS cloud without external datasets")
     p.add_argument("--out", default="results/cluster_distributed.json")
     args = p.parse_args()
@@ -2311,6 +2312,7 @@ def main():
                 trials=args.trials, partition_policy="hybrid2d",
                 gt_img=gt_img, ref_img=ref_img, lpips_eval=lpips_eval,
                 bw_gbps=args.bw_gbps, capture_route=audit_route,
+                strict_all_shards=args.strict_all_shards,
             )
             if args.audit or args.ablation:
                 # FP32 quality control replays the final FP16 route, including its skip set.
@@ -2323,6 +2325,7 @@ def main():
                     trials=1, partition_policy="hybrid2d", patch_dtype=torch.float32, replay_route=audit_route,
                     audit_overselection=True,
                     gt_img=gt_img, ref_img=ref_img, bw_gbps=args.bw_gbps,
+                    strict_all_shards=args.strict_all_shards,
                 )
                 if row["flowgs"]["route_tiles"] != row["flowgs_fp32_patch"]["route_tiles"]:
                     raise RuntimeError("Precision audit used different routes")

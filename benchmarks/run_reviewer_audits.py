@@ -654,6 +654,82 @@ def run_w3_baselines_audit(ext, data_root: Path, scenes: list[str], num_views: i
     return out
 
 
+def format_audit_markdown(out: dict) -> str:
+    lines = ["# FlowGS Real Jetson AGX Orin Silicon Audit Summary", ""]
+    if "w1_ordering" in out:
+        w1 = out["w1_ordering"]["scenes"]
+        scenes = list(w1.keys())
+        lines.extend([
+            "## 1. Intra-Stage Ordering: Candidate-Only vs. Strict All-Shard (138 Views)",
+            "",
+            "| Mode | Mean GT-PSNR (dB) | Mean Self-PSNR vs. FP32 (dB) | Worst Self-PSNR (dB) | Pixels > 1/255 (%) | Pixels > 0.01 (%) | Mean Traffic (MB) | Interval Sync (MB) | Fallback (%) |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ])
+        for m, disp in [
+            ("cand_fp16", "Candidate-Only (FP16)"),
+            ("cand_fp32", "Candidate-Only (FP32)"),
+            ("strict_fp16", "Strict All-Shard (FP16)"),
+            ("strict_fp32", "Strict All-Shard (FP32)"),
+        ]:
+            gts = [w1[s]["summary"][m]["mean_psnr_gt"] for s in scenes]
+            refs = [w1[s]["summary"][m]["mean_psnr_ref"] for s in scenes]
+            wref = min((w1[s]["summary"][m]["worst_psnr_ref"], s, w1[s]["summary"][m]["worst_ref_view"]) for s in scenes)
+            px1 = [w1[s]["summary"][m]["mean_px_gt_1_255_pct"] for s in scenes]
+            px01 = [w1[s]["summary"][m]["mean_px_gt_001_pct"] for s in scenes]
+            mbs = [w1[s]["summary"][m]["mean_total_mb"] for s in scenes]
+            ivs = [w1[s]["summary"][m]["mean_iv_mb"] for s in scenes]
+            fbs = [w1[s]["summary"][m]["mean_fb_pct"] for s in scenes]
+            lines.append(
+                f"| {disp} | {np.mean(gts):.3f} | {np.mean(refs):.2f} | {wref[0]:.2f} (`{wref[1]}:{wref[2]}`) | "
+                f"{np.mean(px1):.2f} | {np.mean(px01):.2f} | {np.mean(mbs):.2f} | {np.mean(ivs):.2f} | {np.mean(fbs):.1f} |"
+            )
+        lines.append("")
+    if "w2_route" in out:
+        lines.extend([
+            "## 2. Stage-0 Route Solver Parity & Latency (Cortex-A78AE + Orin CUDA Merge)",
+            "",
+            "| Config | Packet (B) | Bit-Exact Parity | Migrated Tiles | Python Solve (us) | C++ Solve (us) | CUDA Merge (us) | C++ + Merge (us) |",
+            "|---|---:|:---:|---:|---:|---:|---:|---:|",
+        ])
+        for lbl, rec in out["w2_route"]["configs"].items():
+            lines.append(
+                f"| `{lbl}` | {rec['payload_bytes']} | {'PASS' if rec['parity_exact'] else 'FAIL'} | "
+                f"{rec['n_migrated']} | {rec['py_solve_med_us']:.1f} | {rec['cpp_solve_med_us']:.1f} | "
+                f"{rec['merge_gpu_med_us']:.1f} | {rec['cpp_plus_merge_us']:.1f} |"
+            )
+        lines.append("")
+    if "w3_baselines" in out:
+        rep = out["w3_baselines"].get("replicated_sort_first", {})
+        if rep:
+            lines.extend([
+                "## 3. Replicated Sort-First Baseline on Jetson AGX Orin",
+                "",
+                "| Scene | Gaussians | Model FP32 (GB) | Peak CUDA Mem (GB) | 100% Frontend (ms) | 1/16 Frontend (ms) | 1/16 Backend (ms) | Total Median (ms) |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|",
+            ])
+            for tag, rec in rep.items():
+                lines.append(
+                    f"| `{tag}` | {rec['n_gauss']/1e6:.2f}M | {rec['model_fp32_gb']:.2f} | {rec['peak_cuda_mem_gb']:.2f} | "
+                    f"{rec['fe_full_med_ms']:.2f} | {rec['fe_1_16_med_ms']:.2f} | {rec['be_worst_rank_med_ms']:.2f} | {rec['replicated_total_med_ms']:.2f} |"
+                )
+            lines.append("")
+        cmp = out["w3_baselines"].get("compact_splat_count2d", {})
+        if cmp:
+            lines.extend([
+                "## 4. Compact FP16 2D Splat Count-2D Encoding Trade-Off",
+                "",
+                "| Scene | Encoding | Wire Bytes | Mean GT-PSNR (dB) | Mean Self-PSNR vs. FP32 (dB) | Mean Traffic (MB) |",
+                "|---|---|---:|---:|---:|---:|",
+            ])
+            for sc, vs in cmp.items():
+                for vn, rec in vs.items():
+                    lines.append(
+                        f"| {sc} | `{vn}` | {rec['wire_bytes']} | {rec['mean_psnr_gt']:.3f} | {rec['mean_psnr_ref']:.2f} | {rec['mean_mb']:.2f} |"
+                    )
+            lines.append("")
+    return "\n".join(lines) + "\n"
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--data_root", default=os.environ.get("FLOWGS_DATA_ROOT", "./data"))
@@ -663,6 +739,7 @@ def main():
     p.add_argument("--w1_max_views", type=int, default=0)
     p.add_argument("--w3_num_views", type=int, default=8)
     p.add_argument("--out", default="results/reviewer_audits.json")
+    p.add_argument("--md-out", default="results/AUDIT_SUMMARY.md", help="Write clean Markdown summary tables")
     args = p.parse_args()
 
     ext = load_flowgs_ext()
@@ -680,6 +757,11 @@ def main():
     out_p = Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(out, indent=2))
+    if args.md_out:
+        md_p = Path(args.md_out)
+        md_p.parent.mkdir(parents=True, exist_ok=True)
+        md_p.write_text(format_audit_markdown(out))
+        print(f"[DONE] Saved Markdown audit summary to {md_p}", flush=True)
     print(f"\n[DONE] Saved reviewer audits to {out_p}", flush=True)
 
 
