@@ -46,7 +46,6 @@ def summarize_rows(rows: list[dict]) -> dict:
     arr = np.array([r["med_ms"] for r in rows], dtype=np.float64)
     return {
         "num_views": len(rows),
-        "trials_by_view": [r["trial_audit"] for r in rows],
         "k1_med_ms": float(np.median(arr)),
         "k1_p95_ms": float(np.percentile(arr, 95)),
         "k1_p99_ms": float(np.percentile(arr, 99)),
