@@ -71,6 +71,7 @@ def run_depth_stage(
     audit_overselection: bool = False,
     retinags_ray_clip: dict | None = None,
     radii: torch.Tensor | None = None,
+    strict_all_shards: bool = False,
 ):
     """Execute one depth stage on real CUDA silicon (Selection -> Pre-blend -> Unified Hybrid Rasterizer)."""
     dev = fid_w.device
@@ -104,6 +105,7 @@ def run_depth_stage(
         patch_include_local=(retinags_ray_clip is not None),
         depths=depths, bsp_rank=bsp_rank,
         m2d=means2d, radii=radii, tw=tw, th=th_n,
+        strict_all_shards=strict_all_shards,
     )
     isect_in_core_patch = sel["isect_in_core_patch"]
     patch_group_ids = sel["patch_group_ids"]
@@ -237,11 +239,12 @@ def run_depth_stage(
     torch.cuda.synchronize()
     ev[2].record()
     ext.launch_unified_hybrid_compositor(
-        H, W, th_n, tw, is_first_stage,
+        int(H), int(W), int(th_n), int(tw), int(is_first_stage),
         tile_token_offsets, sorted_tokens,
         means2d, conics, colors, opacities,
         patch_rgba_fp16, state_rgba, out_rgb,
         tile_Tmax, tile_cycles,
+        torch.ones(ntiles, dtype=torch.uint8, device=dev),
     )
     ev[3].record()
     torch.cuda.synchronize()

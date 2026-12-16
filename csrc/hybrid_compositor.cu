@@ -720,6 +720,246 @@ void launch_preblend_patches_retinags(
     }
 }
 
+#include <vector>
+#include <algorithm>
+#include <cmath>
+
+std::tuple<torch::Tensor, torch::Tensor, int64_t, int64_t> resolve_route_compact_cpp(
+    torch::Tensor sync_i32,
+    torch::Tensor own_base_i32,
+    int64_t N,
+    int64_t ntiles,
+    int64_t n_far,
+    double offload_frac,
+    bool patch_first,
+    double return_patch_ms,
+    double startup_merge_ms
+) {
+    TORCH_CHECK(sync_i32.device().is_cpu() && sync_i32.scalar_type() == torch::kInt32 && sync_i32.is_contiguous(),
+                "sync_i32 must be contiguous CPU int32");
+    TORCH_CHECK(own_base_i32.device().is_cpu() && own_base_i32.scalar_type() == torch::kInt32 && own_base_i32.is_contiguous(),
+                "own_base_i32 must be contiguous CPU int32");
+
+    const int64_t skip_bytes = (ntiles + 7) / 8;
+    const int64_t skip_pad = ((skip_bytes + 3) / 4) * 4;
+    const int64_t n_skip_i32 = skip_pad / 4;
+    const int64_t k_budget = static_cast<int64_t>(std::llround(static_cast<double>(ntiles) * offload_frac));
+    const int64_t k_per_rank = (k_budget + N - 1) / N;
+    const int64_t k_slots = k_per_rank * N;
+    const int64_t S = std::max<int64_t>(1, n_far);
+
+    const int32_t* arr = sync_i32.data_ptr<int32_t>();
+    const uint8_t* skip_u8 = reinterpret_cast<const uint8_t*>(arr);
+    const int32_t* own_base = own_base_i32.data_ptr<int32_t>();
+
+    auto skip_bm_t = torch::empty({ntiles}, torch::TensorOptions().dtype(torch::kBool).device(torch::kCPU));
+    bool* skip_bm = skip_bm_t.data_ptr<bool>();
+    for (int64_t t = 0; t < ntiles; ++t) {
+        skip_bm[t] = ((skip_u8[t >> 3] >> (t & 7)) & 1) != 0;
+    }
+
+    auto own_far_t = own_base_i32.clone();
+    int32_t* own_far = own_far_t.data_ptr<int32_t>();
+
+    // Node per-stage loads directly from packet (microseconds -> milliseconds)
+    std::vector<double> node_s(S * N, 0.0);
+    std::vector<double> node_rx_frac(N * S, 0.0);
+    const int32_t* node_us = arr + n_skip_i32;
+    for (int64_t r = 0; r < N; ++r) {
+        for (int64_t s = 0; s < S; ++s) {
+            double g_ms = static_cast<double>(node_us[(r * S + s) * 2 + 0]) * 1e-3;
+            double x_ms = static_cast<double>(node_us[(r * S + s) * 2 + 1]) * 1e-3;
+            double tot = g_ms + x_ms;
+            node_s[s * N + r] = tot;
+            node_rx_frac[r * S + s] = x_ms / std::max(tot, 1e-6);
+        }
+    }
+
+    // Parse compact candidate slots grouped by owner rank (avoids scanning all ntiles per iteration)
+    struct CandRec {
+        int32_t tid;
+        double patch_share;
+        double tot_patch;
+        bool moved;
+        double cost[8];
+        double patch[8];
+    };
+    const int64_t S_cap = std::min<int64_t>(S, 8);
+    const int64_t slot_u16_w = 1 + S;
+    const uint16_t* cand_u16 = reinterpret_cast<const uint16_t*>(arr + n_skip_i32 + N * S * 2);
+
+    std::vector<std::vector<CandRec>> by_owner(N);
+    for (int64_t r = 0; r < N; ++r) by_owner[r].reserve(static_cast<size_t>(k_per_rank));
+
+    int64_t n_advertised = 0;
+    for (int64_t slot = 0; slot < k_slots; ++slot) {
+        uint16_t tid_p1 = cand_u16[slot * slot_u16_w + 0];
+        if (tid_p1 == 0 || tid_p1 > ntiles) continue;
+        int32_t tid = static_cast<int32_t>(tid_p1 - 1);
+        int32_t r_own = own_base[tid];
+        if (r_own < 0 || r_own >= N) continue;
+
+        CandRec rec;
+        rec.tid = tid;
+        rec.moved = false;
+        rec.tot_patch = 0.0;
+        double tot_rx = 0.0;
+        for (int64_t s = 0; s < S_cap; ++s) {
+            uint16_t raw_q = cand_u16[slot * slot_u16_w + 1 + s];
+            double p_cnt = static_cast<double>((raw_q >> 12) & 0xF);
+            double joint_ms = static_cast<double>(raw_q & 0x0FFF) * 0.008;
+            double rx_f = node_rx_frac[r_own * S + s];
+            rec.cost[s] = joint_ms;
+            rec.patch[s] = p_cnt;
+            rec.tot_patch += p_cnt;
+            tot_rx += joint_ms * rx_f;
+        }
+        double ps = (rec.tot_patch * return_patch_ms) / std::max(tot_rx, 1e-9);
+        rec.patch_share = std::max(0.0, std::min(1.0, ps));
+        by_owner[r_own].push_back(rec);
+        n_advertised++;
+    }
+    for (int64_t r = 0; r < N; ++r) {
+        std::sort(by_owner[r].begin(), by_owner[r].end(), [](const CandRec& a, const CandRec& b) {
+            return a.tid < b.tid;
+        });
+    }
+
+    std::vector<uint8_t> is_donor(N, 0);
+    std::vector<uint8_t> is_helper(N, 0);
+    const double ret_unit = return_patch_ms;
+    const double base_margin = startup_merge_ms + 0.03;
+    const double peak_pad = 0.02;
+
+    std::vector<double> stage_w(S_cap, 1.0);
+    stage_w[S_cap - 1] = 1.25;
+    std::vector<double> peaks(S_cap, 0.0);
+    std::vector<double> means(S_cap, 0.0);
+    std::vector<double> dst_score(N, 0.0);
+    std::vector<int64_t> dst_order(N, 0);
+
+    int64_t n_migrated = 0;
+    for (int64_t iter = 0; iter < k_budget; ++iter) {
+        int64_t best_si = 0;
+        double best_gap = -1e18;
+        for (int64_t s = 0; s < S_cap; ++s) {
+            double mx = -1e18, sm = 0.0;
+            for (int64_t r = 0; r < N; ++r) {
+                double v = node_s[s * N + r];
+                if (v > mx) mx = v;
+                sm += v;
+            }
+            peaks[s] = mx;
+            means[s] = sm / static_cast<double>(N);
+            double gap = (mx - means[s]) * stage_w[s];
+            if (gap > best_gap) {
+                best_gap = gap;
+                best_si = s;
+            }
+        }
+
+        int64_t src = -1;
+        double src_val = -1e18;
+        for (int64_t r = 0; r < N; ++r) {
+            if (!is_helper[r] && node_s[best_si * N + r] > src_val) {
+                src_val = node_s[best_si * N + r];
+                src = r;
+            }
+        }
+        if (src < 0 || src_val <= means[best_si] * 1.05) break;
+
+        for (int64_t r = 0; r < N; ++r) {
+            dst_order[r] = r;
+            if (r == src || is_donor[r]) {
+                dst_score[r] = -1e18;
+                continue;
+            }
+            double min_hr = 1e18;
+            for (int64_t s = 0; s < S_cap; ++s) {
+                double hr = peaks[s] - node_s[s * N + r];
+                if (hr < min_hr) min_hr = hr;
+            }
+            dst_score[r] = (peaks[best_si] - node_s[best_si * N + r]) + 0.5 * min_hr;
+        }
+        std::stable_sort(dst_order.begin(), dst_order.end(), [&](int64_t a, int64_t b) {
+            return dst_score[a] > dst_score[b];
+        });
+
+        auto& cands = by_owner[src];
+        if (cands.empty()) break;
+
+        // Check if any candidate on src qualifies (stage patch_first -> fallback tot_patch)
+        bool has_stage_patch = false;
+        if (patch_first) {
+            for (const auto& c : cands) {
+                if (!c.moved && c.cost[best_si] > ret_unit * 0.9 && c.patch[best_si] > 0.0) {
+                    has_stage_patch = true;
+                    break;
+                }
+            }
+        }
+
+        int64_t chosen_dst = -1;
+        int64_t chosen_ci = -1;
+        double best_c_score = -1e18;
+
+        for (int64_t idx = 0; idx < N; ++idx) {
+            int64_t dst_i = dst_order[idx];
+            if (dst_score[dst_i] <= -1e17) break;
+            if ((src_val - node_s[best_si * N + dst_i]) <= base_margin) continue;
+
+            for (size_t ci = 0; ci < cands.size(); ++ci) {
+                const auto& c = cands[ci];
+                if (c.moved || c.cost[best_si] <= ret_unit * 0.9) continue;
+                if (patch_first) {
+                    if (has_stage_patch) {
+                        if (c.patch[best_si] <= 0.0) continue;
+                    } else {
+                        if (c.tot_patch <= 0.0) continue;
+                    }
+                }
+                bool safe = true;
+                for (int64_t s = 0; s < S_cap; ++s) {
+                    double nd = node_s[s * N + dst_i] + c.cost[s] + ret_unit;
+                    if (!(nd < peaks[s] - peak_pad)) {
+                        safe = false;
+                        break;
+                    }
+                }
+                if (safe) {
+                    double nd_si = node_s[best_si * N + dst_i] + c.cost[best_si] + ret_unit;
+                    if (!(nd_si + base_margin < src_val)) safe = false;
+                }
+                if (safe) {
+                    double sc = patch_first ? c.cost[best_si] * (1.0 + 3.0 * c.patch_share) : c.cost[best_si];
+                    if (sc > best_c_score) {
+                        best_c_score = sc;
+                        chosen_ci = static_cast<int64_t>(ci);
+                    }
+                }
+            }
+            if (chosen_ci >= 0) {
+                chosen_dst = dst_i;
+                break;
+            }
+        }
+
+        if (chosen_dst < 0 || chosen_ci < 0) break;
+        auto& picked = cands[static_cast<size_t>(chosen_ci)];
+        own_far[picked.tid] = static_cast<int32_t>(chosen_dst);
+        for (int64_t s = 0; s < S_cap; ++s) {
+            node_s[s * N + src] -= picked.cost[s];
+            node_s[s * N + chosen_dst] += picked.cost[s] + ret_unit;
+        }
+        is_donor[src] = 1;
+        is_helper[chosen_dst] = 1;
+        picked.moved = true;
+        n_migrated++;
+    }
+
+    return std::make_tuple(skip_bm_t, own_far_t, n_migrated, n_advertised);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("launch_preblend_patches", &launch_preblend_patches, "Source-side FP16 patch pre-blending");
     m.def("launch_preblend_patches_retinags", &launch_preblend_patches_retinags, "RetinaGS per-ray spatial indicator patch pre-blending");
@@ -735,4 +975,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("tile_active_mask") = torch::Tensor()
     );
     m.def("launch_associative_merge", &launch_associative_merge, "O(1) Porter-Duff associative far-patch merge");
+    m.def(
+        "resolve_route_compact_cpp",
+        &resolve_route_compact_cpp,
+        "Fast C++ compact Stage-0 route unpack and water-fill offload solver",
+        py::arg("sync_i32"), py::arg("own_base_i32"), py::arg("N"), py::arg("ntiles"), py::arg("n_far"),
+        py::arg("offload_frac") = 0.05, py::arg("patch_first") = true,
+        py::arg("return_patch_ms") = 0.0019, py::arg("startup_merge_ms") = 0.11
+    );
 }

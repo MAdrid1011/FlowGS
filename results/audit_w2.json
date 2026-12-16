@@ -1,0 +1,146 @@
+{
+  "w2_route": {
+    "parity_checks": [
+      {
+        "label": "1080p_N4_nfar2",
+        "exact_skip": true,
+        "exact_far": false,
+        "n_migrated_py": 119,
+        "n_migrated_cpp": 119,
+        "n_advertised_py": 476,
+        "n_advertised_cpp": 476
+      },
+      {
+        "label": "1080p_N8_nfar2",
+        "exact_skip": true,
+        "exact_far": false,
+        "n_migrated_py": 60,
+        "n_migrated_cpp": 60,
+        "n_advertised_py": 480,
+        "n_advertised_cpp": 480
+      },
+      {
+        "label": "1080p_N16_nfar1",
+        "exact_skip": true,
+        "exact_far": false,
+        "n_migrated_py": 30,
+        "n_migrated_cpp": 30,
+        "n_advertised_py": 480,
+        "n_advertised_cpp": 480
+      },
+      {
+        "label": "1080p_N16_nfar2",
+        "exact_skip": true,
+        "exact_far": false,
+        "n_migrated_py": 30,
+        "n_migrated_cpp": 30,
+        "n_advertised_py": 480,
+        "n_advertised_cpp": 480
+      },
+      {
+        "label": "1080p_N32_nfar2",
+        "exact_skip": true,
+        "exact_far": false,
+        "n_migrated_py": 15,
+        "n_migrated_cpp": 15,
+        "n_advertised_py": 480,
+        "n_advertised_cpp": 480
+      },
+      {
+        "label": "4K_N16_nfar2",
+        "exact_skip": true,
+        "exact_far": false,
+        "n_migrated_py": 119,
+        "n_migrated_cpp": 119,
+        "n_advertised_py": 1904,
+        "n_advertised_cpp": 1904
+      }
+    ],
+    "configs": {
+      "1080p_N4_nfar2": {
+        "ntiles": 9480,
+        "N": 4,
+        "n_far": 2,
+        "payload_bytes": 4108,
+        "n_migrated": 119,
+        "parity_exact": false,
+        "py_solve_med_us": 30660.95,
+        "py_solve_p95_us": 30897.94,
+        "cpp_solve_med_us": 87.87,
+        "cpp_solve_p95_us": 103.24,
+        "merge_gpu_med_us": 48.8,
+        "cpp_plus_merge_us": 136.67
+      },
+      "1080p_N8_nfar2": {
+        "ntiles": 9480,
+        "N": 8,
+        "n_far": 2,
+        "payload_bytes": 4196,
+        "n_migrated": 60,
+        "parity_exact": false,
+        "py_solve_med_us": 18282.27,
+        "py_solve_p95_us": 18453.42,
+        "cpp_solve_med_us": 49.81,
+        "cpp_solve_p95_us": 57.48,
+        "merge_gpu_med_us": 39.14,
+        "cpp_plus_merge_us": 88.95
+      },
+      "1080p_N16_nfar1": {
+        "ntiles": 9480,
+        "N": 16,
+        "n_far": 1,
+        "payload_bytes": 3236,
+        "n_migrated": 30,
+        "parity_exact": false,
+        "py_solve_med_us": 9259.17,
+        "py_solve_p95_us": 9449.35,
+        "cpp_solve_med_us": 40.19,
+        "cpp_solve_p95_us": 44.79,
+        "merge_gpu_med_us": 36.85,
+        "cpp_plus_merge_us": 77.04
+      },
+      "1080p_N16_nfar2": {
+        "ntiles": 9480,
+        "N": 16,
+        "n_far": 2,
+        "payload_bytes": 4324,
+        "n_migrated": 30,
+        "parity_exact": false,
+        "py_solve_med_us": 11973.21,
+        "py_solve_p95_us": 12475.21,
+        "cpp_solve_med_us": 40.78,
+        "cpp_solve_p95_us": 46.13,
+        "merge_gpu_med_us": 37.46,
+        "cpp_plus_merge_us": 78.24
+      },
+      "1080p_N32_nfar2": {
+        "ntiles": 9480,
+        "N": 32,
+        "n_far": 2,
+        "payload_bytes": 4580,
+        "n_migrated": 15,
+        "parity_exact": false,
+        "py_solve_med_us": 9202.66,
+        "py_solve_p95_us": 9261.96,
+        "cpp_solve_med_us": 40.29,
+        "cpp_solve_p95_us": 44.09,
+        "merge_gpu_med_us": 35.73,
+        "cpp_plus_merge_us": 76.02
+      },
+      "4K_N16_nfar2": {
+        "ntiles": 37920,
+        "N": 16,
+        "n_far": 2,
+        "payload_bytes": 16420,
+        "n_migrated": 119,
+        "parity_exact": false,
+        "py_solve_med_us": 54217.16,
+        "py_solve_p95_us": 54712.49,
+        "cpp_solve_med_us": 788.38,
+        "cpp_solve_p95_us": 1202.43,
+        "merge_gpu_med_us": 47.98,
+        "cpp_plus_merge_us": 836.36
+      }
+    }
+  }
+}

@@ -13,7 +13,7 @@ def load_flowgs_ext():
         return _EXT_CACHE
     csrc_path = Path(__file__).resolve().parent / "hybrid_compositor.cu"
     _EXT_CACHE = load(
-        name="flowgs_hybrid_compositor_v2",
+        name="flowgs_hybrid_compositor_v4",
         sources=[str(csrc_path)],
         extra_cuda_cflags=["-O3", "--use_fast_math"],
         verbose=False,

@@ -116,36 +116,42 @@ def main() -> None:
                 "peak_cuda_alloc_mb": round(peak_alloc_mb, 3),
             }
 
-            # 2) Live compact 3.2 KB Stage-0 control sync + schedule_far_offload (use_ms=True) + CUDA associative merge
+            # 2) Live compact Stage-0 control sync (default W=4 -> n_far=2, 4324 B at 1080p) + C++ route solver + CUDA merge
             own_base_np = static_grid_owners(th_n, tw, N)
+            own_base_i32 = torch.from_numpy(own_base_np.astype(np.int32)).contiguous()
             rng = np.random.default_rng(2026 + rank)
             w0_tmax = rng.uniform(0.0, 0.9, size=ntiles)
             w0_cyc = rng.uniform(5e4, 5e5, size=ntiles)
             w0_tok = rng.uniform(40.0, 300.0, size=ntiles)
-            rem_s = rng.uniform(10.0, 200.0, size=ntiles)
-            rem_p = (rng.uniform(0.0, 1.0, size=ntiles) > 0.4).astype(np.float64) * 3.0
+            n_far = 2
+            rem_s = rng.uniform(10.0, 200.0, size=(ntiles, n_far))
+            rem_p = (rng.uniform(0.0, 1.0, size=(ntiles, n_far)) > 0.4).astype(np.float64) * 3.0
 
             sync_proto = pack_stage0_sync_compact(
                 rank, N, ntiles, own_base_np, w0_tmax, w0_cyc, w0_tok, rem_s, rem_p,
                 t_rast_w0_ms=1.5, eff_bw_gbps=8.65, offload_frac=0.05, beta=0.25, gamma=20.0,
             )
             sync_payload_bytes = int(sync_proto.numel() * 4)
+            ret_ms = 2052 * 8 / (10.0 * 0.865e6)
             for _ in range(5):
                 tmp_b = sync_proto.clone()
                 dist.all_reduce(tmp_b, op=dist.ReduceOp.SUM)
+                ext.resolve_route_compact_cpp(tmp_b, own_base_i32, N, ntiles, n_far, 0.05, True, ret_ms, 0.11)
             dist.barrier()
-            sync_us_runs = []
-            for _ in range(20):
+            allred_us_runs, solve_us_runs, sync_us_runs = [], [], []
+            for _ in range(30):
                 tmp_b = sync_proto.clone()
                 t0 = time.perf_counter()
                 dist.all_reduce(tmp_b, op=dist.ReduceOp.SUM)
-                _, pred_g, rem_x, rem_p_u, _ = unpack_stage0_sync_compact(tmp_b, N, ntiles, own_base_np, 0.05)
-                schedule_far_offload(
-                    own_base_np, np.zeros(ntiles), pred_g * 1e6, rem_p_u,
-                    rem_rx_ms=rem_x, pred_rem_gpu_ms=pred_g, num_nodes=N, offload_frac=0.05, patch_first=True,
-                )
-                sync_us_runs.append((time.perf_counter() - t0) * 1e6)
+                t1 = time.perf_counter()
+                ext.resolve_route_compact_cpp(tmp_b, own_base_i32, N, ntiles, n_far, 0.05, True, ret_ms, 0.11)
+                t2 = time.perf_counter()
+                allred_us_runs.append((t1 - t0) * 1e6)
+                solve_us_runs.append((t2 - t1) * 1e6)
+                sync_us_runs.append((t2 - t0) * 1e6)
             sync_us = float(np.median(sync_us_runs))
+            allred_us = float(np.median(allred_us_runs))
+            solve_us = float(np.median(solve_us_runs))
 
             n_mig = max(1, int(round(ntiles * 0.05 / N)))
             mig_ids = torch.arange(n_mig, dtype=torch.int32, device="cuda")
@@ -164,6 +170,14 @@ def main() -> None:
                 mts.append(ev0.elapsed_time(ev1) * 1000.0)
             merge_us = float(np.median(mts))
             out["ctrl_N"].setdefault(sc, {})[str(N)] = round(sync_us + merge_us, 2)
+            out.setdefault("ctrl_breakdown", {}).setdefault(sc, {})[str(N)] = {
+                "n_far": n_far,
+                "payload_bytes": sync_payload_bytes,
+                "allreduce_us": round(allred_us, 2),
+                "route_solve_cpp_us": round(solve_us, 2),
+                "merge_gpu_us": round(merge_us, 2),
+                "total_us": round(sync_us + merge_us, 2),
+            }
             out.setdefault("ctrl_payload_bytes", {}).setdefault(sc, {})[str(N)] = sync_payload_bytes
 
             # 3) Offline KD-Tree build time across 1x-8x Gaussian counts (Rank 0)

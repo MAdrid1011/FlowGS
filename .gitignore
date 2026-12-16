@@ -9,3 +9,12 @@ dist/
 data/
 results/*
 !results/.gitkeep
+!results/e2e_and_ablation.json
+!results/sens_and_scale.json
+!results/scale_gauss.json
+!results/overhead_scaling.json
+!results/multinode_net_calib.json
+!results/audit_w1_w3c.json
+!results/audit_w2.json
+!results/overhead_n4_v2.json
+!results/cluster_timeline_n4.json

@@ -848,12 +848,23 @@ def launch_route(rank, N, owners, tmax, cyc, tokens, far_work, raster_ms, bw_gbp
     return work, packet
 
 
-def resolve_route(packet, owners, N, fraction, patch_first, gamma, bw_gbps, n_far=1):
+def resolve_route(packet, owners, N, fraction, patch_first, gamma, bw_gbps, n_far=1, ext=None):
+    ret_ms = 2052 * 8 / (bw_gbps * 0.865e6)
+    if ext is not None and hasattr(ext, "resolve_route_compact_cpp"):
+        own_t = torch.as_tensor(owners, dtype=torch.int32).contiguous()
+        skip_t, far_t, n_mig, n_adv = ext.resolve_route_compact_cpp(
+            packet.contiguous(), own_t, int(N), int(len(owners)), int(n_far),
+            float(fraction), bool(patch_first), float(ret_ms), 0.11,
+        )
+        skip = skip_t.numpy()
+        far = far_t.numpy()
+        moved = far != owners
+        return skip, far, moved, int(n_mig), int(n_adv)
+
     advertised = np.zeros(len(owners), dtype=bool)
     skip, gpu, rx, patches, _ = unpack_stage0_sync_compact(
         packet, N, len(owners), owners, fraction, n_far=n_far, candidate_mask=advertised,
     )
-    ret_ms = 2052 * 8 / (bw_gbps * 0.865e6)
     if n_far > 1:
         stage_costs = [gpu[:, s] + rx[:, s] for s in range(n_far)]
         stage_patches = [patches[:, s] for s in range(n_far)]
@@ -969,6 +980,7 @@ def benchmark_distributed_view(
     audit_overselection: bool = False,
     capture_route: dict | None = None,
     replay_route: dict | None = None,
+    strict_all_shards: bool = False,
 ):
     """
     Execute real N-node asynchronous distributed rendering with dual CUDA streams, pinned host buffers,
@@ -1129,16 +1141,23 @@ def benchmark_distributed_view(
         t_rast_acc = 0.0
         pb_events: list[tuple[int, torch.cuda.Event, torch.cuda.Event]] = []
         rast_events: list[tuple[int, torch.cuda.Event, torch.cuda.Event]] = []
+        stage_timeline: list[dict] = []
 
         for w in range(W_stages):
-            # Complete hidden compact 3.2 KB Stage-0 sync just before entering Far Stage (w == far_start_stage)
+            t_stage_start = time.perf_counter()
+            sync_stage_ms = 0.0
+            iv_stage_ms = 0.0
+            pack_s_ms = 0.0
+            s_wait_ms = 0.0
+            p_wait_ms = 0.0
+            # Complete hidden compact Stage-0 sync just before entering Far Stage (w == far_start_stage)
             if w == far_start_stage and (sync_work is not None or replay_route is not None):
                 t_sw0 = time.perf_counter()
                 if replay_route is None:
                     sync_work.wait()
                     skip_bm, own_far_np, moved_mask, n_migrated, n_advertised = resolve_route(
                         sync_buf_cpu, own_base_np, N, fraction, patch_first, gamma, bw_gbps,
-                        n_far=max(1, W_stages - far_start_stage),
+                        n_far=max(1, W_stages - far_start_stage), ext=ext,
                     )
                     sync_work = None
                 else:
@@ -1153,7 +1172,8 @@ def benchmark_distributed_view(
                 if n_migrated:
                     tile_owner_cur = torch.from_numpy(own_far_np).to(dev).long()
                     reset_helpers(state_rgba, tw, own_base_np, own_far_np, rank, stream_rast)
-                sync_wait_ms_acc += (time.perf_counter() - t_sw0) * 1000.0
+                sync_stage_ms = (time.perf_counter() - t_sw0) * 1000.0
+                sync_wait_ms_acc += sync_stage_ms
 
             t_s0 = time.perf_counter()
             mw = (isect_stage == w) & alive_mask_gpu[itiles]
@@ -1170,12 +1190,14 @@ def benchmark_distributed_view(
                     fid_w, it_w, gsh_w, shard_to_node, tile_owner_base, pv["dep"],
                     ntiles=ntiles, num_nodes=N, mode=mode,
                     m2d=pv["m2d"], radii=pv["radii"], tw=tw, th=th_n,
+                    strict_all_shards=strict_all_shards,
                 )
                 iv_start = time.perf_counter()
                 precomp_bounds, iv_wire_b = sync_candidate_intervals_owner_routed(
                     l_gt, l_gsh, l_zL, l_zU, tile_owner_cur, bsp_rank, ntiles, rank, N, dev,
                 )
-                interval_waits.append((time.perf_counter() - iv_start) * 1000.0)
+                iv_stage_ms = (time.perf_counter() - iv_start) * 1000.0
+                interval_waits.append(iv_stage_ms)
                 interval_bytes += iv_wire_b
                 total_tx_bytes += iv_wire_b
 
@@ -1189,6 +1211,7 @@ def benchmark_distributed_view(
                 precomputed_excl_bounds=precomp_bounds,
                 audit_overselection=(audit_overselection and t_idx == trials),
                 audit_tile_owner=tile_owner_cur,
+                strict_all_shards=strict_all_shards,
             )
             if t_idx == trials:
                 fb_isect_acc += int(sel["fallback_isect_count"])
@@ -1292,9 +1315,13 @@ def benchmark_distributed_view(
 
             # Wait for active S_w and P_w transfers and unpack onto GPU on `stream_rast`
             if s_work is not None:
+                t_ws0 = time.perf_counter()
                 s_work.wait()
+                s_wait_ms = (time.perf_counter() - t_ws0) * 1000.0
             if p_work is not None:
+                t_wp0 = time.perf_counter()
                 p_work.wait()
+                p_wait_ms = (time.perf_counter() - t_wp0) * 1000.0
             if counts is not None:
                 s_recv_flat, far_work = split_far_counts(s_recv_flat, s_lens, counts, own_base_np, rank)
                 n_predicted = int(far_work[1].sum())
@@ -1399,6 +1426,14 @@ def benchmark_distributed_view(
             t_rast_acc += t_rast_stage_ms
             if w == 0:
                 t_rast_w0_ms = max(0.05, t_rast_stage_ms)
+            stage_timeline.append({
+                "w": w,
+                "sync_wait_ms": sync_stage_ms,
+                "interval_wait_ms": iv_stage_ms,
+                "s_wait_ms": s_wait_ms,
+                "p_wait_ms": p_wait_ms,
+                "stage_wall_ms": (t_s2 - t_stage_start) * 1000.0,
+            })
 
             # Launch NON-BLOCKING compact 3.2 KB single-round Stage-0 route sync hidden behind Stage 1 (w == 1)!
             if w == 0 and W_stages > 1 and (enable_skip or enable_offload) and replay_route is None:
@@ -1494,10 +1529,17 @@ def benchmark_distributed_view(
             payload_mb_last = payload / 1e6
             n_migrated_last = int(n_migrated)
             dead_pct_last = float(dead_pct)
+            # Populate exact per-stage CUDA GPU durations into stage_timeline (directly measured, zero assumption)
+            pb_by_w = {sw: float(es.elapsed_time(ee)) for sw, es, ee in pb_events}
+            rast_by_w = {sw: float(es.elapsed_time(ee)) for sw, es, ee in rast_events}
+            for st_rec in stage_timeline:
+                sw = st_rec["w"]
+                st_rec["pb_gpu_ms"] = pb_by_w.get(sw, 0.0)
+                st_rec["rast_gpu_ms"] = rast_by_w.get(sw, 0.0)
             trial_audit.append(dict(
                 rank_ms=rank_ms, slowest_rank=slowest, frame_ms=critical[0],
                 route_apply_ms=critical[6], total_be_ms=critical[7], total_pb_ms=critical[8],
-                interval_exchange_ms=critical[9:],
+                interval_exchange_ms=critical[9:], stage_timeline=stage_timeline,
                 predicted_patch_groups=predicted, candidate_tiles=n_advertised,
                 n_migrated=n_migrated, migrated_core_patches=actual,
                 forecast_bytes=forecasts, interval_bytes=intervals, return_bytes=returned,

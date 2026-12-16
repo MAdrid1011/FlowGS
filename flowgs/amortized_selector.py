@@ -100,11 +100,16 @@ def extract_candidate_depth_intervals(
     tw: int | None = None,
     th: int | None = None,
     node_tile_rects: torch.Tensor | None = None,
+    strict_all_shards: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Extract this rank's compact sparse candidate partial-tile depth intervals
     `(gt[int32], gsh[int32], z_L[float32], z_U[float32])` (16 B per candidate partial tile)
     for lightweight cross-rank interval synchronization prior to `[z_L, z_U]` fallback splitting.
+
+    When `strict_all_shards=True`, exports all active partial-tile intervals `(m, tau)` on this rank
+    (both candidate patches and sparse/local shards) so the tile owner's exclusive prefix-max /
+    suffix-min scan prevents any sparse shard from intruding into a pre-blended core patch.
     """
     dev = fid.device
     if fid.numel() == 0 or mode in ("splat_only", "patch_only"):
@@ -132,7 +137,7 @@ def extract_candidate_depth_intervals(
     n_star = b_patch / b_splat
     pt_is_patch = pt_is_remote & ((raw_per_pt > n_star) if mode == "raw_count" else (amort_per_pt > n_star))
 
-    cand_pt_ids = torch.where(pt_is_patch)[0]
+    cand_pt_ids = torch.arange(n_pt, device=dev) if strict_all_shards else torch.where(pt_is_patch)[0]
     if cand_pt_ids.numel() == 0:
         return (
             torch.empty(0, dtype=torch.int32, device=dev),
@@ -226,6 +231,7 @@ def select_hybrid_representation(
     precomputed_excl_bounds: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     audit_overselection: bool = False,
     audit_tile_owner: torch.Tensor | None = None,
+    strict_all_shards: bool = False,
 ):
     """
     Classify each active intersection into:
@@ -367,15 +373,38 @@ def select_hybrid_representation(
                 excl_pref_zU = torch.where(matched, g_pref_zU[pos], torch.full_like(loc_zU, float("-inf")))
                 excl_suff_zL = torch.where(matched, g_suff_zL[pos], torch.full_like(loc_zL, float("inf")))
             else:
-                k_sorted, g_pref_zU, g_suff_zL, _ = compute_global_excl_bounds(
-                    loc_gt, loc_gsh, loc_zL, loc_zU, bsp_rank, ntiles
-                )
+                if strict_all_shards:
+                    # Include ALL active shards (candidate + sparse + local) on tiles that have >=1 patch candidate
+                    tile_has_cand = torch.zeros(ntiles, dtype=torch.bool, device=dev)
+                    tile_has_cand[loc_gt] = True
+                    active_pt_mask = tile_has_cand[pt_tile]
+                    active_pt_ids = torch.where(active_pt_mask)[0]
+                    z_all = depths[fid.long()].float()
+                    zL_all = torch.full((n_pt,), float("inf"), dtype=torch.float32, device=dev)
+                    zU_all = torch.full((n_pt,), float("-inf"), dtype=torch.float32, device=dev)
+                    zL_all.scatter_reduce_(0, inv_pt, z_all, reduce="amin", include_self=True)
+                    zU_all.scatter_reduce_(0, inv_pt, z_all, reduce="amax", include_self=True)
+                    k_sorted, g_pref_zU, g_suff_zL, _ = compute_global_excl_bounds(
+                        pt_tile[active_pt_ids],
+                        pt_shard[active_pt_ids],
+                        zL_all[active_pt_ids],
+                        zU_all[active_pt_ids],
+                        bsp_rank,
+                        ntiles,
+                    )
+                else:
+                    k_sorted, g_pref_zU, g_suff_zL, _ = compute_global_excl_bounds(
+                        loc_gt, loc_gsh, loc_zL, loc_zU, bsp_rank, ntiles
+                    )
                 loc_keys = loc_gt * 65536 + loc_gsh
                 pos = torch.searchsorted(k_sorted, loc_keys).clamp(0, max(0, k_sorted.numel() - 1))
                 excl_pref_zU = g_pref_zU[pos]
                 excl_suff_zL = g_suff_zL[pos]
 
-            is_intruded = (c_deps < excl_pref_zU[grp_id]) | (c_deps > excl_suff_zL[grp_id])
+            if strict_all_shards:
+                is_intruded = (c_deps <= excl_pref_zU[grp_id]) | (c_deps >= excl_suff_zL[grp_id])
+            else:
+                is_intruded = (c_deps < excl_pref_zU[grp_id]) | (c_deps > excl_suff_zL[grp_id])
             in_non_overlap = ~is_intruded
 
             core_metric = torch.zeros(n_grp, dtype=torch.float32, device=dev)
