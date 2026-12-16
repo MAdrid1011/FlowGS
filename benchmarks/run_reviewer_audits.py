@@ -35,7 +35,7 @@ from flowgs.io_utils import load_ply, load_test_views, load_gt_tensor, cam_to_vi
 from flowgs.kd_partition import build_kdtree_microshards, bsp_front_to_back_order
 from flowgs.amortized_selector import select_hybrid_representation
 from flowgs.stage_pipeline import run_depth_stage
-from flowgs.transmittance_sched import hybrid_2d_base_partition, static_grid_owners
+from flowgs.transmittance_sched import hybrid_2d_base_partition, static_grid_owners, predict_remaining_load
 from benchmarks.run_cluster_distributed import (
     run_local_frontend,
     pack_stage0_sync_compact,
@@ -654,6 +654,199 @@ def run_w3_baselines_audit(ext, data_root: Path, scenes: list[str], num_views: i
     return out
 
 
+def run_w4_helper_exec_audit(ext, data_root: Path, scenes: list[str], max_views: int = 0) -> dict:
+    """
+    Real Orin silicon audit of W4: helper (0, 1) execution vs. local (C_n, T_n) continuation on
+    actually migrated Patch-First tiles across all 6 scenes (138 views).
+    """
+    print("\n=== [W4 Audit] Helper (0,1) vs Local (C_n,T_n) Cycles & New-Straggler Rate on Orin ===", flush=True)
+    N, M, W_stages = 16, 128, 4
+    n_far = W_stages - 2
+    out = {"config": {"N": N, "M": M, "W": W_stages, "offload_frac": 0.05}, "scenes": {}}
+
+    with torch.no_grad():
+        for sc in scenes:
+            sdir = data_root / sc
+            means, quats, scales, opacities, sh = load_ply(str(sdir / "point_cloud.ply"), device="cuda")
+            sh_deg = int(round(math.sqrt(sh.shape[1]))) - 1
+            views = load_test_views(sdir, max_views=max_views if max_views > 0 else None)
+
+            sh_ids_np, tree, s2n_np, _ = build_kdtree_microshards(means.cpu().numpy(), M=M, N=N)
+            g_shard_all = torch.from_numpy(sh_ids_np).cuda().long()
+            shard_to_node = torch.from_numpy(s2n_np).cuda().long()
+
+            all_mig_tmax = []
+            mig_cyc_loc_sum = 0.0
+            mig_cyc_hlp_sum = 0.0
+            mig_rel_errs = []
+            n_views_with_mig = 0
+            n_new_straggler_views = 0
+            peak_red_pcts = []
+            tot_migrated = 0
+
+            for vi, (cam, _) in enumerate(views):
+                pv = run_local_frontend(means, quats, scales, sh, sh_deg, cam, target_w=1920)
+                W_im, H_im, tw, th_n, ntiles = pv["W"], pv["H"], pv["tw"], pv["th_n"], pv["ntiles"]
+                fid, itiles = pv["fid"], pv["itiles"]
+                g_sh = g_shard_all[fid.long()]
+
+                z_isect = pv["dep"][fid.long()]
+                q_cuts = compute_stage_cuts(z_isect, W_stages)
+                isect_stage = torch.zeros(fid.numel(), dtype=torch.int32, device="cuda")
+                for s_idx, zc in enumerate(q_cuts):
+                    isect_stage = torch.where(z_isect > zc, torch.full_like(isect_stage, s_idx + 1), isect_stage)
+
+                n_star = 2048.0 / 48.0
+                pt_k = g_sh * ntiles + itiles.long()
+                u_pt, inv_pt_w = torch.unique(pt_k, return_inverse=True)
+                pt_c = torch.bincount(inv_pt_w, minlength=u_pt.numel()).float()
+                pt_t = u_pt % ntiles
+                pt_w = torch.where(pt_c > n_star, torch.full_like(pt_c, 20.0), pt_c)
+                hyb_loc = torch.zeros(ntiles, dtype=torch.float32, device="cuda")
+                hyb_loc.scatter_add_(0, pt_t, pt_w)
+                own_base_np = hybrid_2d_base_partition(np.maximum(hyb_loc.cpu().numpy().reshape(th_n, tw), 1.0), N).astype(np.int32)
+                tile_owner = torch.from_numpy(own_base_np).cuda().long()
+
+                bsp_ord = bsp_front_to_back_order(tree, pv["cam_pos_np"])
+                bsp_rk_np = np.zeros(M, dtype=np.int32)
+                for rk, sid_i in enumerate(bsp_ord):
+                    bsp_rk_np[sid_i] = rk
+                bsp_rank = torch.from_numpy(bsp_rk_np).cuda()
+
+                # Near stages (0, 1)
+                state_near = torch.zeros((H_im, W_im, 4), dtype=torch.float32, device="cuda")
+                out_near = torch.zeros((H_im, W_im, 3), dtype=torch.float32, device="cuda")
+                w0_tmax_np = None
+                w0_cyc_np = None
+                w0_tok_np = None
+                w0_rast_ms = 0.5
+                for w in (0, 1):
+                    mw = (isect_stage == w)
+                    st = run_depth_stage(
+                        ext, H_im, W_im, tw, th_n, ntiles,
+                        pv["m2d"], pv["con"], pv["col"], opacities, pv["dep"],
+                        fid[mw], itiles[mw], g_sh[mw], shard_to_node, bsp_rank, tile_owner,
+                        num_nodes=N, selection_mode="amortized", use_interval_split=True,
+                        is_first_stage=1 if w == 0 else 0,
+                        state_rgba=state_near, out_rgb=out_near, patch_dtype=torch.float16,
+                        radii=pv["radii"],
+                    )
+                    if w == 0:
+                        w0_tmax_np = st["tile_Tmax"].cpu().numpy().astype(np.float64)
+                        w0_cyc_np = st["tile_cycles"].cpu().numpy().astype(np.float64)
+                        w0_tok_np = st["rem_splat_per_tile"] + 20.0 * st["rem_patch_per_tile"]
+                        w0_rast_ms = max(0.05, st["t_rast_ms"] / N)
+
+                # Far stages (2, 3): Pass A = local continuation from (C_n, T_n)
+                state_loc = state_near.clone()
+                out_loc = out_near.clone()
+                rem_s_2d = np.zeros((ntiles, n_far), dtype=np.float64)
+                rem_p_2d = np.zeros((ntiles, n_far), dtype=np.float64)
+                cyc_far_loc = np.zeros(ntiles, dtype=np.float64)
+                for s_i, w in enumerate((2, 3)):
+                    mw = (isect_stage == w)
+                    st = run_depth_stage(
+                        ext, H_im, W_im, tw, th_n, ntiles,
+                        pv["m2d"], pv["con"], pv["col"], opacities, pv["dep"],
+                        fid[mw], itiles[mw], g_sh[mw], shard_to_node, bsp_rank, tile_owner,
+                        num_nodes=N, selection_mode="amortized", use_interval_split=True,
+                        is_first_stage=0, state_rgba=state_loc, out_rgb=out_loc,
+                        patch_dtype=torch.float16, radii=pv["radii"],
+                    )
+                    rem_s_2d[:, s_i] = st["rem_splat_per_tile"]
+                    rem_p_2d[:, s_i] = st["rem_patch_per_tile"]
+                    cyc_far_loc += st["tile_cycles"].cpu().numpy().astype(np.float64)
+
+                # Pack Stage-0 sync across all 16 ranks and solve Patch-First route via C++ solver
+                pkt_sum = None
+                for r in range(N):
+                    p_r = pack_stage0_sync_compact(
+                        r, N, ntiles, own_base_np, w0_tmax_np, w0_cyc_np, w0_tok_np,
+                        rem_s_2d, rem_p_2d, t_rast_w0_ms=w0_rast_ms, eff_bw_gbps=8.65,
+                        offload_frac=0.05, beta=0.25, gamma=20.0, patch_first=True,
+                    )
+                    pkt_sum = p_r if pkt_sum is None else (pkt_sum + p_r)
+                skip_bm, own_far_np, moved, n_mig, _ = resolve_route(
+                    pkt_sum, own_base_np, N, 0.05, True, 20.0, 10.0, n_far=n_far, ext=ext
+                )
+                if n_mig == 0:
+                    continue
+                n_views_with_mig += 1
+                tot_migrated += n_mig
+
+                # Pass B = helper execution starting from (0, 1) on far stages (2, 3)
+                state_hlp = torch.zeros((H_im, W_im, 4), dtype=torch.float32, device="cuda")
+                state_hlp[:, :, 3] = 1.0
+                out_hlp = torch.zeros((H_im, W_im, 3), dtype=torch.float32, device="cuda")
+                cyc_far_hlp = np.zeros(ntiles, dtype=np.float64)
+                for w in (2, 3):
+                    mw = (isect_stage == w)
+                    st = run_depth_stage(
+                        ext, H_im, W_im, tw, th_n, ntiles,
+                        pv["m2d"], pv["con"], pv["col"], opacities, pv["dep"],
+                        fid[mw], itiles[mw], g_sh[mw], shard_to_node, bsp_rank, tile_owner,
+                        num_nodes=N, selection_mode="amortized", use_interval_split=True,
+                        is_first_stage=0, state_rgba=state_hlp, out_rgb=out_hlp,
+                        patch_dtype=torch.float16, radii=pv["radii"],
+                    )
+                    cyc_far_hlp += st["tile_cycles"].cpu().numpy().astype(np.float64)
+
+                # Compare Eq. (4) prediction vs actual helper cycles on migrated tiles
+                pred_far_cyc, _ = predict_remaining_load(
+                    w0_tmax_np, rem_s_2d.sum(axis=1), rem_p_2d.sum(axis=1),
+                    w0_cyc_np, w0_tok_np, beta=0.25, gamma=20.0, eps=1e-4,
+                )
+                mig_idx = np.where(moved)[0]
+                all_mig_tmax.extend(w0_tmax_np[mig_idx].tolist())
+                loc_m = cyc_far_loc[mig_idx]
+                hlp_m = cyc_far_hlp[mig_idx]
+                mig_cyc_loc_sum += float(loc_m.sum())
+                mig_cyc_hlp_sum += float(hlp_m.sum())
+                valid_m = hlp_m > 1e3
+                if np.any(valid_m):
+                    rel = np.abs(pred_far_cyc[mig_idx][valid_m] - hlp_m[valid_m]) / hlp_m[valid_m]
+                    mig_rel_errs.extend(rel.tolist())
+
+                # Actual post-offload per-node far-stage GPU cycles (home keeps non-moved local, helpers pay (0,1) cycles!)
+                alive = ~skip_bm
+                pre_node = np.bincount(own_base_np[alive], weights=cyc_far_loc[alive], minlength=N)
+                eff_tile_cyc = np.where(moved, cyc_far_hlp, cyc_far_loc)
+                post_node = np.bincount(own_far_np[alive], weights=eff_tile_cyc[alive], minlength=N)
+                pre_peak = float(pre_node.max())
+                post_peak = float(post_node.max())
+                if pre_peak > 0:
+                    peak_red_pcts.append((1.0 - post_peak / pre_peak) * 100.0)
+                helpers = np.unique(own_far_np[mig_idx])
+                if len(helpers) > 0 and float(post_node[helpers].max()) > pre_peak:
+                    n_new_straggler_views += 1
+
+            t_arr = np.asarray(all_mig_tmax, dtype=np.float64) if all_mig_tmax else np.array([0.0])
+            sc_rec = {
+                "num_views": len(views),
+                "views_with_migration": n_views_with_mig,
+                "total_migrated_tiles": int(tot_migrated),
+                "migrated_tmax_med": round(float(np.median(t_arr)), 3),
+                "migrated_tmax_p10": round(float(np.percentile(t_arr, 10)), 3),
+                "migrated_tmax_lt_02_pct": round(float(np.mean(t_arr < 0.2) * 100.0), 2),
+                "helper_vs_local_cyc_ratio": round(mig_cyc_hlp_sum / max(1.0, mig_cyc_loc_sum), 4),
+                "migrated_pred_med_rel_err_pct": round(float(np.median(mig_rel_errs) * 100.0), 1) if mig_rel_errs else 0.0,
+                "new_straggler_views": int(n_new_straggler_views),
+                "new_straggler_pct": round(100.0 * n_new_straggler_views / max(1, n_views_with_mig), 2),
+                "mean_far_peak_cyc_reduction_pct": round(float(np.mean(peak_red_pcts)), 2) if peak_red_pcts else 0.0,
+            }
+            out["scenes"][sc] = sc_rec
+            print(
+                f"  [{sc:9s} ({len(views):2d}v)] mig={tot_migrated:4d} | T0_med={sc_rec['migrated_tmax_med']:.3f} (P10={sc_rec['migrated_tmax_p10']:.3f}, <0.2={sc_rec['migrated_tmax_lt_02_pct']:4.1f}%) | "
+                f"Helper/Local_cyc={sc_rec['helper_vs_local_cyc_ratio']:.3f}x | NewStrag={sc_rec['new_straggler_views']}/{n_views_with_mig} ({sc_rec['new_straggler_pct']:.1f}%) | "
+                f"FarPeakRed={sc_rec['mean_far_peak_cyc_reduction_pct']:.1f}%",
+                flush=True,
+            )
+            del means, quats, scales, opacities, sh, g_shard_all
+            gc.collect()
+            torch.cuda.empty_cache()
+    return out
+
+
 def format_audit_markdown(out: dict) -> str:
     lines = ["# FlowGS Real Jetson AGX Orin Silicon Audit Summary", ""]
     if "w1_ordering" in out:
@@ -727,13 +920,28 @@ def format_audit_markdown(out: dict) -> str:
                         f"| {sc} | `{vn}` | {rec['wire_bytes']} | {rec['mean_psnr_gt']:.3f} | {rec['mean_psnr_ref']:.2f} | {rec['mean_mb']:.2f} |"
                     )
             lines.append("")
+    if "w4_helper_exec" in out:
+        w4 = out["w4_helper_exec"]["scenes"]
+        lines.extend([
+            "## 5. Helper (0, 1) Execution vs. Local Continuation on Migrated Tiles (138 Views)",
+            "",
+            "| Scene | Migrated Tiles | Median $T^{(0)}_{\\max}$ | P10 $T^{(0)}_{\\max}$ | Helper / Local Cycles | New-Straggler Views | Far-Peak Cycle Reduction (%) |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ])
+        for sc, rec in w4.items():
+            lines.append(
+                f"| {sc} | {rec['total_migrated_tiles']} | {rec['migrated_tmax_med']:.3f} | {rec['migrated_tmax_p10']:.3f} | "
+                f"{rec['helper_vs_local_cyc_ratio']:.3f}x | {rec['new_straggler_views']}/{rec['views_with_migration']} ({rec['new_straggler_pct']:.1f}%) | "
+                f"{rec['mean_far_peak_cyc_reduction_pct']:.1f} |"
+            )
+        lines.append("")
     return "\n".join(lines) + "\n"
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--data_root", default=os.environ.get("FLOWGS_DATA_ROOT", "./data"))
-    p.add_argument("--parts", nargs="+", default=["w2_route", "w1_ordering", "w3_baselines"])
+    p.add_argument("--parts", nargs="+", default=["w2_route", "w1_ordering", "w3_baselines", "w4_helper_exec"])
     p.add_argument("--w1_scenes", nargs="+", default=["bicycle", "garden", "stump", "treehill", "flowers", "drjohnson"])
     p.add_argument("--w3_scenes", nargs="+", default=["bicycle", "garden", "drjohnson"])
     p.add_argument("--w1_max_views", type=int, default=0)
@@ -753,6 +961,8 @@ def main():
         out["w3_baselines"] = run_w3_baselines_audit(ext, data_root, args.w3_scenes, num_views=args.w3_num_views, run_rep=True, run_compact=True)
     elif "w3_compact" in args.parts:
         out["w3_baselines"] = run_w3_baselines_audit(ext, data_root, args.w3_scenes, num_views=args.w3_num_views, run_rep=False, run_compact=True)
+    if "w4_helper_exec" in args.parts:
+        out["w4_helper_exec"] = run_w4_helper_exec_audit(ext, data_root, args.w1_scenes, max_views=args.w1_max_views)
 
     out_p = Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)

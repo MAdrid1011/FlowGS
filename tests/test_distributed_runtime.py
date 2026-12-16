@@ -48,6 +48,12 @@ def gloo_worker(rank, n, filename):
         assert forecast[1].sum() == (n - 1 if rank == 0 else 0)
         t = torch.ones(len(owners))
         t[5] = 0
+        # Verify exact O(log N) tree_allreduce_sum parity against standard dist.all_reduce(SUM)
+        probe_tree = torch.arange(32, dtype=torch.int32) + rank * 7
+        probe_ref = probe_tree.clone()
+        hops = rt.tree_allreduce_sum(probe_tree, rank, n)
+        dist.all_reduce(probe_ref, op=dist.ReduceOp.SUM)
+        assert torch.equal(probe_tree, probe_ref) and hops <= 2 * int(np.ceil(np.log2(max(2, n))))
         sync, packet = rt.launch_route(rank, n, owners, t, t * 20000, t * 100,
                                        forecast, 0.5, 10, 0.05, 0.25, 20)
         sync.wait()

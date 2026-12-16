@@ -43,6 +43,7 @@ from benchmarks.run_cluster_distributed import (
     pack_stage0_sync_compact,
     unpack_stage0_sync_compact,
     build_bitpacked_patch_mask,
+    tree_allreduce_sum,
 )
 from benchmarks.run_scale_gauss import densify_scene
 
@@ -135,14 +136,14 @@ def main() -> None:
             ret_ms = 2052 * 8 / (10.0 * 0.865e6)
             for _ in range(5):
                 tmp_b = sync_proto.clone()
-                dist.all_reduce(tmp_b, op=dist.ReduceOp.SUM)
+                tree_allreduce_sum(tmp_b, rank, N)
                 ext.resolve_route_compact_cpp(tmp_b, own_base_i32, N, ntiles, n_far, 0.05, True, ret_ms, 0.11)
             dist.barrier()
             allred_us_runs, solve_us_runs, sync_us_runs = [], [], []
             for _ in range(30):
                 tmp_b = sync_proto.clone()
                 t0 = time.perf_counter()
-                dist.all_reduce(tmp_b, op=dist.ReduceOp.SUM)
+                tree_allreduce_sum(tmp_b, rank, N)
                 t1 = time.perf_counter()
                 ext.resolve_route_compact_cpp(tmp_b, own_base_i32, N, ntiles, n_far, 0.05, True, ret_ms, 0.11)
                 t2 = time.perf_counter()

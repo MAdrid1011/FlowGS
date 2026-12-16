@@ -46,3 +46,14 @@
 | drjohnson | `compact_28B_fp32xy` | 28 | 28.346 | 62.61 | 16.27 |
 | drjohnson | `compact_24B_all_fp16` | 24 | 28.380 | 51.73 | 13.94 |
 
+## 5. Helper (0, 1) Execution vs. Local Continuation on Migrated Tiles (138 Views)
+
+| Scene | Migrated Tiles | Median $T^{(0)}_{\max}$ | P10 $T^{(0)}_{\max}$ | Helper / Local Cycles | New-Straggler Views | Far-Peak Cycle Reduction (%) |
+|---|---:|---:|---:|---:|---:|---:|
+| bicycle | 920 | 0.994 | 0.975 | 1.039x | 0/25 (0.0%) | 11.4 |
+| garden | 837 | 1.000 | 0.991 | 1.005x | 0/24 (0.0%) | 4.3 |
+| stump | 523 | 0.991 | 0.955 | 1.101x | 0/16 (0.0%) | 2.5 |
+| treehill | 758 | 0.989 | 0.964 | 1.573x | 0/18 (0.0%) | 2.5 |
+| flowers | 751 | 1.000 | 0.943 | 1.030x | 0/22 (0.0%) | 4.0 |
+| drjohnson | 1010 | 0.984 | 0.941 | 1.070x | 0/33 (0.0%) | 3.9 |
+

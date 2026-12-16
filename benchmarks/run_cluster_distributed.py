@@ -30,6 +30,7 @@ True asynchronous multi-node execution semantics:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import json
 import math
@@ -830,9 +831,91 @@ def start_stage0_splats(buffers, counts, owners, rank):
     return work, recv, lengths, sent
 
 
+_CTRL_GROUP_CACHE: dict[int, object] = {}
+_CTRL_EXECUTOR = ThreadPoolExecutor(max_workers=1)
+
+
+def _get_ctrl_group():
+    """Return a dedicated Gloo control group for O(log N) tree all-reduce so P2P tags never collide with data traffic."""
+    world_key = id(dist.group.WORLD)
+    grp = _CTRL_GROUP_CACHE.get(world_key)
+    if grp is None:
+        grp = dist.new_group(backend=dist.get_backend())
+        _CTRL_GROUP_CACHE[world_key] = grp
+    return grp
+
+
+def tree_allreduce_sum(tensor: torch.Tensor, rank: int, world_size: int, group=None) -> int:
+    """
+    Exact O(log N)-hop tree all-reduce (SUM) over P2P sends/recvs for compact Stage-0 control buffers:
+      - Power-of-2 world_size (2, 4, 8, 16, 32): exact log2(N)-hop recursive doubling (butterfly).
+      - Non-power-of-2 world_size: exact ceil(log2 N)-hop binomial-tree reduce + binomial broadcast.
+    Returns the exact hop count executed.
+    """
+    if world_size <= 1:
+        return 0
+    grp = _get_ctrl_group() if group is None else group
+    peer_buf = torch.empty_like(tensor)
+    is_pow2 = (world_size & (world_size - 1)) == 0
+    if is_pow2:
+        hops = int(round(math.log2(world_size)))
+        for k in range(hops):
+            peer = rank ^ (1 << k)
+            ops = [
+                dist.P2POp(dist.isend, tensor, peer, group=grp),
+                dist.P2POp(dist.irecv, peer_buf, peer, group=grp),
+            ]
+            reqs = dist.batch_isend_irecv(ops)
+            for req in reqs:
+                req.wait()
+            tensor.add_(peer_buf)
+        return hops
+
+    # Binomial-tree reduce to rank 0 + binomial-tree broadcast from rank 0
+    hops = int(math.ceil(math.log2(world_size)))
+    step = 1
+    while step < world_size:
+        if (rank % (2 * step)) == 0:
+            src = rank + step
+            if src < world_size:
+                dist.recv(peer_buf, src=src, group=grp)
+                tensor.add_(peer_buf)
+        elif (rank % step) == 0:
+            dst = rank - step
+            dist.send(tensor, dst=dst, group=grp)
+            break
+        step <<= 1
+    step = 1 << (hops - 1)
+    while step >= 1:
+        if (rank % (2 * step)) == 0:
+            dst = rank + step
+            if dst < world_size:
+                dist.send(tensor, dst=dst, group=grp)
+        elif (rank % step) == 0:
+            src = rank - step
+            dist.recv(tensor, src=src, group=grp)
+        step >>= 1
+    return 2 * hops
+
+
+class _TreeAllReduceHandle:
+    def __init__(self, future):
+        self._future = future
+
+    def wait(self):
+        return self._future.result()
+
+
+def tree_allreduce_sum_async(tensor: torch.Tensor, rank: int, world_size: int, group=None):
+    """Launch non-blocking O(log N)-hop tree all-reduce on a dedicated control group."""
+    grp = _get_ctrl_group() if group is None else group
+    fut = _CTRL_EXECUTOR.submit(tree_allreduce_sum, tensor, rank, world_size, grp)
+    return _TreeAllReduceHandle(fut)
+
+
 def launch_route(rank, N, owners, tmax, cyc, tokens, far_work, raster_ms, bw_gbps,
                  fraction, beta, gamma, patch_first=True, n_far=1):
-    """All ranks send disjoint home-tile slots. A skip-only run needs no predictions."""
+    """All ranks send disjoint home-tile slots via exact O(log N)-hop tree all-reduce."""
     n = len(owners)
     if far_work is None:
         shape = (n, n_far) if n_far > 1 else (n,)
@@ -844,7 +927,7 @@ def launch_route(rank, N, owners, tmax, cyc, tokens, far_work, raster_ms, bw_gbp
         splats, patches, t_rast_w0_ms=max(0.05, raster_ms), eff_bw_gbps=bw_gbps * 0.865,
         offload_frac=fraction, beta=beta, gamma=gamma, rx_splats=rx_splats, patch_first=patch_first,
     )
-    work = dist.all_reduce(packet, op=dist.ReduceOp.SUM, async_op=True)
+    work = tree_allreduce_sum_async(packet, rank, N)
     return work, packet
 
 
@@ -1477,25 +1560,20 @@ def benchmark_distributed_view(
             rem_ms = max(0.0, local_ms - local_fe - local_ctrl)
             total_be_all = sum(float(es.elapsed_time(ee)) for _, es, ee in rast_events)
             total_pb_all = sum(float(es.elapsed_time(ee)) for _, es, ee in pb_events)
-            if async_pipeline and W_stages > 1:
-                # Exposed GPU events on critical path: Stages 0 and W-1
-                exposed_be_ms = sum(
-                    float(es.elapsed_time(ee))
-                    for sw, es, ee in rast_events
-                    if sw == 0 or sw == W_stages - 1
-                )
-                exposed_pb_ms = sum(
-                    float(es.elapsed_time(ee))
-                    for sw, es, ee in pb_events
-                    if sw == 0 or sw == W_stages - 1
-                )
+            # Uniform directly-measured critical-path attribution across all baselines (no assumed stage hiding)
+            measured_comm_ms = sum(
+                st["interval_wait_ms"] + st["s_wait_ms"] + st["p_wait_ms"]
+                for st in stage_timeline
+            )
+            local_comm = min(rem_ms, max(0.0, measured_comm_ms))
+            exposed_gpu_ms = max(0.0, rem_ms - local_comm)
+            gpu_sum = total_pb_all + total_be_all
+            if gpu_sum > 1e-9:
+                local_be = exposed_gpu_ms * (total_be_all / gpu_sum)
+                local_pb = exposed_gpu_ms * (total_pb_all / gpu_sum)
+                overlap_ratio = max(0.0, 1.0 - exposed_gpu_ms / gpu_sum)
             else:
-                # Unified GPU-event timing across all stages for non-pipelined baselines
-                exposed_be_ms = total_be_all
-                exposed_pb_ms = total_pb_all
-            local_be = min(rem_ms, max(0.0, exposed_be_ms))
-            local_pb = min(max(0.0, rem_ms - local_be), max(0.0, exposed_pb_ms))
-            local_comm = max(0.0, rem_ms - local_be - local_pb)
+                local_be, local_pb, overlap_ratio = 0.0, 0.0, 0.0
             timing = torch.tensor([local_ms, local_fe, local_pb, local_comm, local_be, local_ctrl,
                                    sync_wait_ms_acc, total_be_all, total_pb_all, *interval_waits], dtype=torch.float64)
             all_timings = [torch.empty_like(timing) for _ in range(N)]
@@ -1539,6 +1617,7 @@ def benchmark_distributed_view(
             trial_audit.append(dict(
                 rank_ms=rank_ms, slowest_rank=slowest, frame_ms=critical[0],
                 route_apply_ms=critical[6], total_be_ms=critical[7], total_pb_ms=critical[8],
+                measured_comm_ms=measured_comm_ms, overlap_ratio=overlap_ratio,
                 interval_exchange_ms=critical[9:], stage_timeline=stage_timeline,
                 predicted_patch_groups=predicted, candidate_tiles=n_advertised,
                 n_migrated=n_migrated, migrated_core_patches=actual,
